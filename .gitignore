@@ -1,0 +1,26 @@
+# Commit only the files needed to build and publish bithead.
+# Everything at the repository root is ignored unless it is listed below,
+# so build output (target/), chain data (data/), exports, editor settings
+# and agent/tool state can never be committed by accident.
+
+/*
+!/.gitignore
+
+# Project metadata and documentation
+!/Cargo.toml
+!/Cargo.lock
+!/README.md
+!/CHANGELOG.md
+!/CONTRIBUTING.md
+!/SECURITY.md
+!/LICENSE-MIT
+
+# Source code
+!/src/
+!/src/**
+
+# CI and release workflows
+!/.github/
+!/.github/dependabot.yml
+!/.github/workflows/
+!/.github/workflows/**

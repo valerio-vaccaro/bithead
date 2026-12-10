@@ -1,0 +1,40 @@
+[package]
+name = "bithead"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.85"
+description = "Bitcoin block-header sync over the P2P protocol, with a CLI and a desktop GUI"
+license = "MIT"
+readme = "README.md"
+keywords = ["bitcoin", "block-headers", "p2p", "spv", "sync"]
+categories = ["cryptography::cryptocurrencies", "command-line-utilities"]
+repository = "https://github.com/valerio-vaccaro/bithead"
+homepage = "https://github.com/valerio-vaccaro/bithead"
+include = [
+    "src/**/*",
+    "Cargo.toml",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE-MIT",
+]
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
+egui_plot = { version = "0.39", optional = true }
+sha2 = "0.10"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui_plot"]
+
+[[bin]]
+name = "bithead"
+path = "src/main.rs"
+
+[[bin]]
+name = "bithead-gui"
+path = "src/bin/bithead-gui.rs"
+required-features = ["gui"]
+
+[profile.release]
+lto = "thin"

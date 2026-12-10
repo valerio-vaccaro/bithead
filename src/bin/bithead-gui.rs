@@ -1,0 +1,1645 @@
+//! Desktop GUI: sync headers and explore the stored chain.
+#![forbid(unsafe_code)]
+
+use bithead::announce::{self, Announcer, LANGUAGES, Language, Notify};
+use bithead::chain::{ChainError, HeaderChain, HeaderInfo};
+use bithead::hash::Hash256;
+use bithead::params::Network;
+use bithead::sync::{
+    self, PeerState, Phase, SharedChain, SyncOptions, SyncStatus, format_time, lock,
+};
+use bithead::uint::U256;
+use eframe::egui::{self, Color32, RichText};
+use egui_plot::{Line, Plot, PlotPoints};
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const NETWORKS: [Network; 4] = [
+    Network::Mainnet,
+    Network::Testnet3,
+    Network::Testnet4,
+    Network::Signet,
+];
+const MAX_LOG_LINES: usize = 2000;
+const RECENT_HEADERS: u32 = 100;
+const CHART_POINTS: u32 = 1500;
+const INTERVAL_WINDOW: u32 = 144;
+const TARGET_BLOCK_SECS: f64 = 600.0;
+const NOTIFY_MODES: [(Notify, &str); 4] = [
+    (Notify::Both, "Sound + speech"),
+    (Notify::Sound, "Sound"),
+    (Notify::Speech, "Speech"),
+    (Notify::Off, "Silent"),
+];
+
+// Palette: near-black blue-grey surfaces, one warm accent, clear status hues.
+const INK: Color32 = Color32::from_rgb(10, 14, 19);
+const SURFACE: Color32 = Color32::from_rgb(16, 22, 29);
+const RAISED: Color32 = Color32::from_rgb(27, 37, 48);
+const HOVER: Color32 = Color32::from_rgb(38, 51, 66);
+const LINE: Color32 = Color32::from_rgb(43, 57, 72);
+const TEXT: Color32 = Color32::from_rgb(232, 237, 242);
+const MUTED: Color32 = Color32::from_rgb(148, 164, 181);
+const ACCENT: Color32 = Color32::from_rgb(247, 147, 26);
+const SKY: Color32 = Color32::from_rgb(66, 165, 245);
+const GREEN: Color32 = Color32::from_rgb(52, 199, 123);
+const AMBER: Color32 = Color32::from_rgb(245, 176, 65);
+const RED: Color32 = Color32::from_rgb(239, 83, 80);
+
+/// Install the app theme on the egui context.
+fn install_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = SURFACE;
+    v.window_fill = SURFACE;
+    v.extreme_bg_color = INK;
+    v.faint_bg_color = Color32::from_rgb(21, 29, 38);
+    v.override_text_color = Some(TEXT);
+    v.weak_text_color = Some(MUTED);
+    v.hyperlink_color = SKY;
+    v.selection.bg_fill = ACCENT;
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.window_corner_radius = egui::CornerRadius::same(10);
+    v.menu_corner_radius = egui::CornerRadius::same(8);
+    let widget = |bg: Color32, fg: Color32, radius: u8| egui::style::WidgetVisuals {
+        bg_fill: bg,
+        weak_bg_fill: bg,
+        bg_stroke: egui::Stroke::new(1.0, LINE),
+        corner_radius: egui::CornerRadius::same(radius),
+        fg_stroke: egui::Stroke::new(1.0, fg),
+        expansion: 0.0,
+    };
+    v.widgets.noninteractive = widget(SURFACE, MUTED, 8);
+    v.widgets.inactive = widget(RAISED, TEXT, 6);
+    v.widgets.hovered = widget(HOVER, TEXT, 6);
+    v.widgets.active = widget(ACCENT, INK, 6);
+    v.widgets.open = widget(HOVER, TEXT, 6);
+    ctx.set_visuals(v);
+    ctx.global_style_mut(|s| {
+        s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        s.spacing.button_padding = egui::vec2(10.0, 5.0);
+        s.spacing.window_margin = egui::Margin::same(10);
+    });
+}
+
+/// Colour of a log line, by the severity words it carries.
+fn log_color(line: &str) -> Color32 {
+    let lower = line.to_ascii_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|k| lower.contains(k));
+    if has(&["cannot", "failed", "error", "invalid", "fork"]) {
+        RED
+    } else if has(&["warning", "discarding", "rewriting", "retrying", "no peer"]) {
+        AMBER
+    } else if has(&["ready", "synced", "new tip", "connected", "starting"]) {
+        GREEN
+    } else {
+        MUTED
+    }
+}
+
+/// A small rounded status chip with a coloured dot and label.
+fn chip(ui: &mut egui::Ui, text: &str, color: Color32, pulse: f32) {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            26,
+        ))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                let radius = 3.2 + pulse * 1.1;
+                ui.painter().circle_filled(dot.center(), radius, color);
+                ui.label(RichText::new(text).color(color).strong().size(12.0));
+            });
+        });
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1200.0, 800.0])
+            .with_min_inner_size([800.0, 500.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "bithead",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}
+
+enum ChainSlot {
+    Loading(JoinHandle<Result<HeaderChain, ChainError>>),
+    Ready(SharedChain),
+    Failed(String),
+}
+
+struct SyncRunner {
+    opts: SyncOptions,
+    handle: JoinHandle<Result<(), ChainError>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Header,
+    Charts,
+    Peers,
+}
+
+/// Reset the plot's zoom and pan when `reset` is set (used by the Reset zoom button).
+fn with_reset(plot: Plot<'_>, reset: bool) -> Plot<'_> {
+    if reset { plot.reset() } else { plot }
+}
+
+/// Coordinates of a plot hover position, whichever kind it is.
+fn hover_xy(pos: &egui_plot::HoverPosition<'_>) -> (f64, f64) {
+    match pos {
+        egui_plot::HoverPosition::NearDataPoint { position, .. }
+        | egui_plot::HoverPosition::Elsewhere { position } => (position.x, position.y),
+    }
+}
+
+const CHART_HEIGHT: f32 = 240.0;
+
+/// A chart plot with area zoom configured. With `area_zoom`, left-drag draws
+/// the zoom rectangle; otherwise left-drag pans and right-drag draws it.
+/// Only the x-axis zooms: the y-axis is fitted automatically to the visible
+/// x-range by [`fit_y_to_visible`], so a zoomed area always fills the height.
+/// Scroll-wheel page scrolling stays with the surrounding scroll area.
+fn chart_plot(name: &str, area_zoom: bool, reset: bool) -> Plot<'_> {
+    let plot = Plot::new(name)
+        .height(CHART_HEIGHT)
+        .allow_scroll(false)
+        .allow_zoom(egui::Vec2b::new(true, false))
+        .allow_boxed_zoom(true)
+        .boxed_zoom_pointer_button(if area_zoom {
+            egui::PointerButton::Primary
+        } else {
+            egui::PointerButton::Secondary
+        })
+        .allow_drag(egui::Vec2b::new(!area_zoom, false))
+        .auto_bounds(egui::Vec2b::new(true, true));
+    with_reset(plot, reset)
+}
+
+/// Y range covering every point of `series` inside `min_x..=max_x`, plus any
+/// `extra` reference values (for example a target line), padded for headroom.
+fn visible_y_range(
+    series: &[&[[f64; 2]]],
+    min_x: f64,
+    max_x: f64,
+    extra: &[f64],
+) -> Option<(f64, f64)> {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for points in series {
+        for p in *points {
+            if p[0] >= min_x && p[0] <= max_x && p[1].is_finite() {
+                min = min.min(p[1]);
+                max = max.max(p[1]);
+            }
+        }
+    }
+    for y in extra {
+        min = min.min(*y);
+        max = max.max(*y);
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    if min == max {
+        min -= 1.0;
+        max += 1.0;
+    } else {
+        let pad = (max - min) * 0.08;
+        min -= pad;
+        max += pad;
+    }
+    Some((min, max))
+}
+
+/// Fit the y-axis to the data visible in the plot's current x-range. Uses
+/// last frame's bounds, so the fit settles one frame after an x-zoom.
+fn fit_y_to_visible(plot: &mut egui_plot::PlotUi, series: &[&[[f64; 2]]], extra: &[f64]) {
+    let range = plot.plot_bounds().range_x();
+    if let Some((min, max)) = visible_y_range(series, *range.start(), *range.end(), extra) {
+        plot.set_plot_bounds_y(min..=max);
+    }
+}
+
+/// Grey vertical line at the first block of each year (height-based charts).
+fn year_lines(plot: &mut egui_plot::PlotUi, stats: &Stats) {
+    for (height, year, _) in &stats.years {
+        plot.vline(
+            egui_plot::VLine::new(year.to_string(), *height as f64)
+                .color(Color32::from_rgba_unmultiplied(160, 160, 160, 110))
+                .width(1.0f32),
+        );
+    }
+}
+
+/// Grey vertical line at 1 Jan of each year (the blocks-per-day chart).
+fn year_lines_by_day(plot: &mut egui_plot::PlotUi, stats: &Stats) {
+    for (_, year, day) in &stats.years {
+        plot.vline(
+            egui_plot::VLine::new(year.to_string(), *day)
+                .color(Color32::from_rgba_unmultiplied(160, 160, 160, 110))
+                .width(1.0f32),
+        );
+    }
+}
+
+/// Hashrate estimation windows in blocks, with a label and a plot colour.
+const HASHRATE_WINDOWS: [(u32, &str, Color32); 3] = [
+    (144, "144 blocks (~1 day)", Color32::from_rgb(230, 140, 40)),
+    (
+        1008,
+        "1008 blocks (~1 week)",
+        Color32::from_rgb(60, 160, 230),
+    ),
+    (
+        2016,
+        "2016 blocks (1 retarget period)",
+        Color32::from_rgb(120, 200, 110),
+    ),
+];
+
+/// Series for the Charts tab, all derived from the stored headers.
+#[derive(Clone, Default)]
+struct Stats {
+    /// (height, raw difficulty)
+    difficulty: Vec<[f64; 2]>,
+    /// (first height of the year, year, days since epoch of 1 Jan of that year)
+    years: Vec<(u32, u32, f64)>,
+    /// (height, average seconds per block over the last INTERVAL_WINDOW blocks)
+    interval: Vec<[f64; 2]>,
+    /// One series per HASHRATE_WINDOWS entry: (height, log10 of hashrate in H/s)
+    hashrate: Vec<Vec<[f64; 2]>>,
+    /// (height where the new difficulty starts, % change in difficulty)
+    retarget: Vec<[f64; 2]>,
+    /// (height, log2 of cumulative chainwork)
+    cumulative_work: Vec<[f64; 2]>,
+    /// (days since 1970-01-01 UTC, blocks timestamped that day)
+    per_day: Vec<[f64; 2]>,
+}
+
+fn build_stats(chain: &HeaderChain) -> Stats {
+    let tip = chain.height();
+    let step = (tip / CHART_POINTS).max(1);
+    let samples: Vec<u32> = (1..=tip)
+        .step_by(step as usize)
+        .chain(std::iter::once(tip))
+        .filter(|&h| h > 0)
+        .collect();
+
+    let mut stats = Stats {
+        hashrate: vec![Vec::new(); HASHRATE_WINDOWS.len()],
+        ..Default::default()
+    };
+    for h in samples {
+        let Some(cur) = chain.get(h) else { continue };
+        let t = cur.header.time as f64;
+        stats.difficulty.push([h as f64, cur.header.difficulty()]);
+        stats
+            .cumulative_work
+            .push([h as f64, cur.chainwork.to_f64().log2()]);
+
+        if let Some(base) = chain.get(h - h.min(INTERVAL_WINDOW)) {
+            let window = h.min(INTERVAL_WINDOW) as f64;
+            stats
+                .interval
+                .push([h as f64, (t - base.header.time as f64) / window]);
+        }
+
+        // Work added over the window ≈ expected hashes; divide by elapsed time.
+        for (series, (window, _, _)) in stats.hashrate.iter_mut().zip(HASHRATE_WINDOWS) {
+            if h < window {
+                continue;
+            }
+            let Some(base) = chain.get(h - window) else {
+                continue;
+            };
+            let dt = t - base.header.time as f64;
+            if dt <= 0.0 {
+                continue;
+            }
+            let work = (cur.chainwork - base.chainwork).to_f64();
+            if work > 0.0 {
+                series.push([h as f64, work.log10() - dt.log10()]);
+            }
+        }
+    }
+
+    // Difficulty change at each retarget: expected period duration vs. actual.
+    let interval = chain.params().difficulty_adjustment_interval();
+    let expected = interval as f64 * TARGET_BLOCK_SECS;
+    for p in 1..=(tip + 1) / interval {
+        let (Some(first), Some(last)) =
+            (chain.get((p - 1) * interval), chain.get(p * interval - 1))
+        else {
+            continue;
+        };
+        let span = last.header.time as f64 - first.header.time as f64;
+        if span > 0.0 {
+            stats
+                .retarget
+                .push([(p * interval) as f64, (expected / span - 1.0) * 100.0]);
+        }
+    }
+
+    let mut days: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+    // First block of each year, for the vertical year separators. Block times
+    // are close to height order, so the first header past 1 Jan marks the year.
+    let mut next_year = chain.get(0).map(|g| year_of_time(g.header.time) + 1);
+    for h in 0..=tip {
+        if let Some(i) = chain.get(h) {
+            *days.entry(i.header.time / 86_400).or_default() += 1;
+            if let Some(year) = next_year {
+                if i.header.time as i64 >= days_from_civil(year as i64, 1, 1) * 86_400 {
+                    stats
+                        .years
+                        .push((h, year, days_from_civil(year as i64, 1, 1) as f64));
+                    next_year = Some(year + 1);
+                }
+            }
+        }
+    }
+    stats.per_day = days
+        .into_iter()
+        .map(|(d, n)| [d as f64, n as f64])
+        .collect();
+    stats
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Calendar year of a unix timestamp, from its formatted UTC date.
+fn year_of_time(ts: u32) -> u32 {
+    format_time(ts)[..4].parse().unwrap_or(1970)
+}
+
+/// CSV contents for every chart series, as (file name, contents) pairs.
+fn chart_csvs(stats: &Stats) -> Vec<(&'static str, String)> {
+    fn rows(header: &str, points: &[[f64; 2]]) -> String {
+        let mut out = String::from(header);
+        out.push('\n');
+        for p in points {
+            out.push_str(&format!("{},{}\n", p[0] as u64, p[1]));
+        }
+        out
+    }
+    // Merge the hashrate windows onto shared height rows.
+    let mut hashrate: std::collections::BTreeMap<u64, [Option<f64>; 3]> = Default::default();
+    for (w, series) in stats.hashrate.iter().enumerate() {
+        for p in series {
+            hashrate.entry(p[0] as u64).or_default()[w] = Some(10f64.powf(p[1]));
+        }
+    }
+    let mut hashrate_csv = String::from(
+        "height,hashrate_144_blocks_hs,hashrate_1008_blocks_hs,hashrate_2016_blocks_hs\n",
+    );
+    for (height, values) in &hashrate {
+        let cell = |v: Option<f64>| v.map(|x| x.to_string()).unwrap_or_default();
+        hashrate_csv.push_str(&format!(
+            "{},{},{},{}\n",
+            height,
+            cell(values[0]),
+            cell(values[1]),
+            cell(values[2])
+        ));
+    }
+    let mut per_day_csv = String::from("date,blocks\n");
+    for p in &stats.per_day {
+        let date = &format_time((p[0] as u32).saturating_mul(86_400))[..10];
+        per_day_csv.push_str(&format!("{},{}\n", date, p[1] as u64));
+    }
+    let mut years_csv = String::from("year,first_height,date\n");
+    for (height, year, day) in &stats.years {
+        let date = &format_time((*day as u32).saturating_mul(86_400))[..10];
+        years_csv.push_str(&format!("{},{},{}\n", year, height, date));
+    }
+    vec![
+        (
+            "difficulty.csv",
+            rows("height,difficulty", &stats.difficulty),
+        ),
+        (
+            "block_interval.csv",
+            rows("height,seconds_per_block", &stats.interval),
+        ),
+        ("hashrate.csv", hashrate_csv),
+        (
+            "retarget.csv",
+            rows("height,difficulty_change_percent", &stats.retarget),
+        ),
+        (
+            "cumulative_work.csv",
+            rows("height,log2_chainwork", &stats.cumulative_work),
+        ),
+        ("blocks_per_day.csv", per_day_csv),
+        ("years.csv", years_csv),
+    ]
+}
+
+/// Write every chart series as a CSV file in `dir`, creating it if needed.
+fn export_charts(stats: &Stats, dir: &std::path::Path) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let mut written = Vec::new();
+    for (name, contents) in chart_csvs(stats) {
+        let path = dir.join(name);
+        std::fs::write(&path, contents)
+            .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+/// Compact duration: `45s`, `3m 05s`, `2h 10m`, `1d 3h`.
+fn fmt_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else if secs < 86_400 {
+        format!("{}h {:02}m", secs / 3600, secs % 3600 / 60)
+    } else {
+        format!("{}d {}h", secs / 86_400, secs % 86_400 / 3600)
+    }
+}
+
+fn fmt_hashrate(h: f64) -> String {
+    const UNITS: [&str; 8] = [
+        "H/s", "kH/s", "MH/s", "GH/s", "TH/s", "PH/s", "EH/s", "ZH/s",
+    ];
+    let mut v = h;
+    let mut i = 0;
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    format!("{:.2} {}", v, UNITS[i])
+}
+
+struct App {
+    network: Network,
+    datadir: String,
+    connect: String,
+    notify: Notify,
+    lang: &'static Language,
+    slot: ChainSlot,
+    runner: Option<SyncRunner>,
+    /// Start sync as soon as the header store finishes loading.
+    auto_start_on_load: bool,
+    status: SyncStatus,
+    logs: Arc<Mutex<VecDeque<String>>>,
+
+    query: String,
+    query_error: Option<String>,
+    selected: Option<u32>,
+    follow_tip: bool,
+    tab: Tab,
+
+    chart_log: bool,
+    /// Left-drag selects an area to zoom into, instead of panning.
+    area_zoom: bool,
+    /// Result of the last CSV export, shown in the Charts tab.
+    export_msg: Option<Result<String, String>>,
+
+    stats: Option<Stats>,
+    stats_height: Option<u32>,
+    stats_built: Instant,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext) -> App {
+        install_theme(&cc.egui_ctx);
+        let logs = Arc::new(Mutex::new(VecDeque::new()));
+        let sink_logs = Arc::clone(&logs);
+        let ctx = cc.egui_ctx.clone();
+        sync::set_log_sink(move |line| {
+            println!("{}", line);
+            let mut l = lock(&sink_logs);
+            l.push_back(line.to_string());
+            while l.len() > MAX_LOG_LINES {
+                l.pop_front();
+            }
+            ctx.request_repaint();
+        });
+
+        let datadir = "data".to_string();
+        let network = Network::Mainnet;
+        App {
+            slot: Self::load(network, &datadir),
+            network,
+            datadir,
+            connect: String::new(),
+            notify: Notify::Both,
+            lang: Language::by_code("en").unwrap(),
+            runner: None,
+            auto_start_on_load: true,
+            status: SyncStatus::default(),
+            logs,
+            query: String::new(),
+            query_error: None,
+            selected: None,
+            follow_tip: true,
+            tab: Tab::Header,
+            chart_log: true,
+            area_zoom: true,
+            export_msg: None,
+            stats: None,
+            stats_height: None,
+            stats_built: Instant::now(),
+        }
+    }
+
+    fn load(network: Network, datadir: &str) -> ChainSlot {
+        sync::log(&format!(
+            "opening {} header store (verifying all stored headers)…",
+            network
+        ));
+        let dir = PathBuf::from(datadir);
+        ChainSlot::Loading(thread::spawn(move || {
+            HeaderChain::open(network.params(), &dir)
+        }))
+    }
+
+    fn reload(&mut self) {
+        self.auto_start_on_load = true;
+        self.slot = Self::load(self.network, &self.datadir);
+        self.selected = None;
+        self.follow_tip = true;
+        self.stats = None;
+        self.stats_height = None;
+        self.status = SyncStatus::default();
+    }
+
+    fn chain(&self) -> Option<&SharedChain> {
+        match &self.slot {
+            ChainSlot::Ready(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.runner.is_some()
+    }
+
+    fn start_sync(&mut self) {
+        let Some(chain) = self.chain().cloned() else {
+            return;
+        };
+        let connect: Vec<String> = self
+            .connect
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if self.notify.speech() && announce::speech_engine().is_none() {
+            sync::log(
+                "warning: no speech engine found (install piper, pico2wave, espeak-ng or speech-dispatcher); announcing without speech",
+            );
+        } else if self.notify.speech() {
+            sync::log(&format!(
+                "speech voice: {}",
+                announce::describe_voice(self.lang)
+            ));
+        }
+        let opts = SyncOptions {
+            announce: Announcer::new(self.notify, self.lang),
+            ..Default::default()
+        };
+        let thread_opts = opts.clone();
+        sync::log(&format!("starting {} sync", self.network));
+        let handle = thread::spawn(move || bithead::node::run(&chain, connect, &thread_opts));
+        self.runner = Some(SyncRunner { opts, handle });
+    }
+
+    fn stop_sync(&mut self) {
+        if let Some(r) = &self.runner {
+            r.opts
+                .stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            sync::log("stopping sync…");
+        }
+    }
+
+    /// Advance background work: finished loads and sync threads.
+    fn poll_background(&mut self) {
+        if let ChainSlot::Loading(h) = &self.slot {
+            if h.is_finished() {
+                let ChainSlot::Loading(h) =
+                    std::mem::replace(&mut self.slot, ChainSlot::Failed(String::new()))
+                else {
+                    unreachable!()
+                };
+                self.slot = match h.join() {
+                    Ok(Ok(chain)) => {
+                        sync::log(&format!(
+                            "loaded {} headers, tip {} at height {}",
+                            chain.height() + 1,
+                            chain.tip_hash(),
+                            chain.height()
+                        ));
+                        ChainSlot::Ready(Arc::new(Mutex::new(chain)))
+                    }
+                    Ok(Err(e)) => {
+                        sync::log(&format!("cannot open header store: {}", e));
+                        ChainSlot::Failed(e.to_string())
+                    }
+                    Err(_) => ChainSlot::Failed("loader thread panicked".into()),
+                };
+                // Launch path: begin syncing without waiting for a click.
+                // The flag is consumed here, so a manual Stop is not undone.
+                if self.auto_start_on_load && matches!(self.slot, ChainSlot::Ready(_)) {
+                    self.auto_start_on_load = false;
+                    self.start_sync();
+                }
+            }
+        }
+
+        if let Some(r) = &self.runner {
+            self.status = lock(&r.opts.status).clone();
+            if r.handle.is_finished() {
+                let r = self.runner.take().unwrap();
+                match r.handle.join() {
+                    Ok(Ok(())) => sync::log("sync stopped"),
+                    Ok(Err(e)) => sync::log(&format!("sync failed: {}", e)),
+                    Err(_) => sync::log("sync thread panicked"),
+                }
+                self.status.phase = Phase::Stopped;
+                self.status.peer = None;
+            }
+        }
+    }
+
+    fn run_query(&mut self) {
+        self.query_error = None;
+        let Some(chain) = self.chain().cloned() else {
+            return;
+        };
+        let chain = lock(&chain);
+        let q = self.query.trim().to_string();
+        let q = q.as_str();
+        let found = if q.eq_ignore_ascii_case("tip") || q.is_empty() {
+            Some(chain.height())
+        } else if let Ok(h) = q.parse::<u32>() {
+            if h <= chain.height() { Some(h) } else { None }
+        } else if let Some(hash) = Hash256::from_hex(q) {
+            chain.height_of(&hash)
+        } else {
+            self.query_error = Some("enter a height, a 64-character block hash, or \"tip\"".into());
+            return;
+        };
+        match found {
+            Some(h) => {
+                drop(chain);
+                self.select(h);
+            }
+            None => self.query_error = Some(format!("no header {} in the best chain", q)),
+        }
+    }
+
+    fn select(&mut self, height: u32) {
+        self.selected = Some(height);
+        self.follow_tip = false;
+        self.query_error = None;
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_background();
+        let busy = self.running() || matches!(self.slot, ChainSlot::Loading(_));
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(if busy { 100 } else { 1000 }));
+
+        // Snapshot chain data so the lock isn't held while drawing.
+        let snapshot = self.chain().cloned().map(|c| {
+            let c = lock(&c);
+            let tip = c.height();
+            if self.follow_tip {
+                self.selected = Some(tip);
+            }
+            let selected = self.selected.and_then(|h| c.get(h.min(tip)));
+            let next = self.selected.and_then(|h| c.get(h + 1)).map(|i| i.hash);
+            let recent: Vec<HeaderInfo> = (tip.saturating_sub(RECENT_HEADERS - 1)..=tip)
+                .rev()
+                .filter_map(|h| c.get(h))
+                .collect();
+            let stats_stale = self.stats_height != Some(tip)
+                && (self.stats.is_none() || self.stats_built.elapsed() > Duration::from_secs(3));
+            if self.tab == Tab::Charts && stats_stale {
+                self.stats = Some(build_stats(&c));
+                self.stats_height = Some(tip);
+                self.stats_built = Instant::now();
+            }
+            Snapshot {
+                tip: c.get(tip).unwrap(),
+                selected,
+                next,
+                recent,
+                path: c.path().display().to_string(),
+            }
+        });
+
+        self.top_bar(ui, snapshot.as_ref());
+        self.log_panel(ui);
+        if let Some(s) = &snapshot {
+            self.recent_panel(ui, s);
+        }
+        egui::CentralPanel::default().show(ui, |ui| match (&self.slot, &snapshot) {
+            (ChainSlot::Loading(_), _) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Loading and verifying {} headers…", self.network));
+                });
+            }
+            (ChainSlot::Failed(e), _) => {
+                ui.colored_label(Color32::RED, format!("Cannot open header store: {}", e));
+            }
+            (ChainSlot::Ready(_), Some(s)) => {
+                let s = s.clone();
+                self.explorer(ui, &s);
+            }
+            _ => {}
+        });
+    }
+}
+
+#[derive(Clone)]
+struct Snapshot {
+    tip: HeaderInfo,
+    selected: Option<HeaderInfo>,
+    next: Option<Hash256>,
+    recent: Vec<HeaderInfo>,
+    path: String,
+}
+
+impl App {
+    fn top_bar(&mut self, ui: &mut egui::Ui, snap: Option<&Snapshot>) {
+        egui::Panel::top("controls").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                // Brand mark: an orange tile with the Bitcoin sign.
+                let (tile, _) =
+                    ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                ui.painter().rect_filled(tile, 7.0, ACCENT);
+                ui.painter().text(
+                    tile.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "B",
+                    egui::FontId::proportional(19.0),
+                    INK,
+                );
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("bithead").strong().size(17.0));
+                    ui.label(
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                            .color(MUTED)
+                            .size(10.5),
+                    );
+                });
+                ui.separator();
+                let running = self.running();
+                ui.add_enabled_ui(!running, |ui| {
+                    let before = self.network;
+                    egui::ComboBox::from_id_salt("network")
+                        .selected_text(self.network.name())
+                        .show_ui(ui, |ui| {
+                            for n in NETWORKS {
+                                ui.selectable_value(&mut self.network, n, n.name());
+                            }
+                        });
+                    if self.network != before {
+                        self.reload();
+                    }
+                    ui.label("Data dir");
+                    let r =
+                        ui.add(egui::TextEdit::singleline(&mut self.datadir).desired_width(140.0));
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        self.reload();
+                    }
+                    ui.label("Peers");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.connect)
+                            .hint_text("DNS seeds (or host:port, …)")
+                            .desired_width(200.0),
+                    );
+                    ui.separator();
+                    let mode_label = NOTIFY_MODES
+                        .iter()
+                        .find(|(m, _)| *m == self.notify)
+                        .map_or("", |(_, l)| l);
+                    egui::ComboBox::from_id_salt("notify")
+                        .selected_text(mode_label.to_string())
+                        .show_ui(ui, |ui| {
+                            for (mode, label) in NOTIFY_MODES {
+                                ui.selectable_value(&mut self.notify, mode, label);
+                            }
+                        });
+                    egui::ComboBox::from_id_salt("lang")
+                        .selected_text(self.lang.name)
+                        .show_ui(ui, |ui| {
+                            for l in LANGUAGES {
+                                ui.selectable_value(&mut self.lang, l, l.name);
+                            }
+                        });
+                });
+                let ready = self.chain().is_some();
+                if running {
+                    let stopping = self.runner.as_ref().is_some_and(|r| r.opts.stopped());
+                    if ui
+                        .add_enabled(
+                            !stopping,
+                            egui::Button::new(RichText::new("Stop sync").strong())
+                                .fill(Color32::from_rgb(96, 38, 36)),
+                        )
+                        .clicked()
+                    {
+                        self.stop_sync();
+                    }
+                } else if ui
+                    .add_enabled(
+                        ready,
+                        egui::Button::new(RichText::new("Start sync").strong().color(INK))
+                            .fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    self.start_sync();
+                }
+            });
+            ui.add_space(2.0);
+
+            if let Some(s) = snap {
+                ui.horizontal(|ui| {
+                    let (txt, color) = match (self.running(), self.status.phase) {
+                        (false, _) => ("idle", MUTED),
+                        (true, Phase::Connecting) | (true, Phase::Idle) => ("connecting", AMBER),
+                        (true, Phase::Syncing) => ("syncing", SKY),
+                        (true, Phase::Synced) => ("synced · following", GREEN),
+                        (true, Phase::Stopped) => ("stopping", MUTED),
+                    };
+                    // The status dot breathes while we are actively syncing.
+                    let active = self.running()
+                        && matches!(self.status.phase, Phase::Connecting | Phase::Syncing);
+                    let pulse = if active {
+                        (ui.ctx().input(|i| i.time) * 2.4).sin() as f32 * 0.5 + 0.5
+                    } else {
+                        0.0
+                    };
+                    chip(ui, txt, color, pulse);
+                    ui.label(
+                        RichText::new(format!("height {}", s.tip.height))
+                            .strong()
+                            .color(TEXT)
+                            .size(13.0),
+                    );
+                    ui.label(RichText::new(format_time(s.tip.header.time) + " UTC").color(MUTED));
+                    ui.separator();
+                    let connected = self
+                        .status
+                        .peers
+                        .iter()
+                        .filter(|p| p.state.connected())
+                        .count();
+                    if connected > 0 {
+                        chip(ui, &format!("{} node(s)", connected), SKY, 0.0);
+                        ui.label(RichText::new("see Peers tab").color(MUTED));
+                    } else if let Some(p) = self.status.peer {
+                        ui.label(format!("peer {} {}", p, self.status.peer_agent));
+                    } else {
+                        ui.label(RichText::new(&s.path).weak());
+                    }
+                });
+                if self.running() && self.status.peer_height > 0 {
+                    let target = self.status.peer_height.max(s.tip.height);
+                    let frac = s.tip.height as f32 / target as f32;
+                    // Smooth the bar toward the real value instead of jumping.
+                    let shown = ui.ctx().animate_value_with_time(
+                        egui::Id::unique("sync-progress"),
+                        frac,
+                        0.45,
+                    );
+                    // Black text on the orange bar.
+                    ui.add(
+                        egui::ProgressBar::new(shown).fill(ACCENT).text(
+                            RichText::new(format!(
+                                "{} / {} ({:.1}%)",
+                                s.tip.height,
+                                target,
+                                frac * 100.0
+                            ))
+                            .color(INK),
+                        ),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+        });
+    }
+
+    fn log_panel(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::bottom("log")
+            .resizable(true)
+            .default_size(110.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Log");
+                    if ui.small_button("Clear").clicked() {
+                        lock(&self.logs).clear();
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for line in lock(&self.logs).iter() {
+                            ui.label(
+                                RichText::new(line)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(log_color(line)),
+                            );
+                        }
+                    });
+            });
+    }
+
+    fn recent_panel(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        egui::Panel::left("recent")
+            .resizable(true)
+            .default_size(310.0)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.strong(format!("Latest {} headers", s.recent.len()));
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("recent_grid")
+                            .striped(true)
+                            .num_columns(3)
+                            .show(ui, |ui| {
+                                for info in &s.recent {
+                                    let sel = s
+                                        .selected
+                                        .as_ref()
+                                        .is_some_and(|x| x.height == info.height);
+                                    // Black text when the orange selection is behind it.
+                                    let height_text = RichText::new(info.height.to_string())
+                                        .color(if sel { INK } else { TEXT });
+                                    if ui.selectable_label(sel, height_text).clicked() {
+                                        self.select(info.height);
+                                    }
+                                    ui.label(
+                                        RichText::new(format_time(info.header.time)).size(11.0),
+                                    );
+                                    let h = info.hash.to_string();
+                                    ui.label(
+                                        RichText::new(format!("{}…{}", &h[..8], &h[56..]))
+                                            .monospace()
+                                            .size(11.0),
+                                    )
+                                    .on_hover_text(h);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            });
+    }
+
+    fn explorer(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            // Segmented tabs: the active one is filled with the accent colour.
+            let tab_button = |ui: &mut egui::Ui, tab: Tab, label: String, current: Tab| {
+                let selected = current == tab;
+                let text = RichText::new(label)
+                    .strong()
+                    .color(if selected { INK } else { MUTED });
+                let clicked = ui
+                    .add(egui::Button::selectable(selected, text).corner_radius(7.0))
+                    .clicked();
+                clicked.then_some(tab)
+            };
+            let connected = self
+                .status
+                .peers
+                .iter()
+                .filter(|p| p.state.connected())
+                .count();
+            let mut chosen = None;
+            for (tab, label) in [
+                (Tab::Header, "Header".to_string()),
+                (Tab::Charts, "Charts".to_string()),
+                (Tab::Peers, format!("Peers ({})", connected)),
+            ] {
+                if let Some(t) = tab_button(ui, tab, label, self.tab) {
+                    chosen = Some(t);
+                }
+            }
+            if let Some(t) = chosen {
+                self.tab = t;
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("height, block hash, or \"tip\"")
+                    .desired_width((ui.available_width() - 180.0).clamp(160.0, 520.0))
+                    .font(egui::TextStyle::Monospace),
+            );
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Find").clicked() || enter {
+                self.run_query();
+            }
+            ui.checkbox(&mut self.follow_tip, "Follow tip");
+        });
+        if let Some(e) = &self.query_error {
+            ui.colored_label(Color32::from_rgb(220, 60, 60), e);
+        }
+        ui.add_space(6.0);
+        match self.tab {
+            Tab::Header => {
+                egui::ScrollArea::both()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.header_tab(ui, s));
+            }
+            Tab::Charts => self.charts_tab(ui, s),
+            Tab::Peers => self.peers_tab(ui),
+        }
+    }
+
+    fn peers_tab(&mut self, ui: &mut egui::Ui) {
+        let mut peers = self.status.peers.clone();
+        // Connected nodes first, then by address.
+        peers.sort_by(|a, b| {
+            (!a.state.connected())
+                .cmp(&(!b.state.connected()))
+                .then_with(|| a.addr.to_string().cmp(&b.addr.to_string()))
+        });
+        let connected = peers.iter().filter(|p| p.state.connected()).count();
+        ui.label(format!(
+            "{} node(s) connected · {} tracked this run · our height {}",
+            connected,
+            peers.len(),
+            self.status.peer_height
+        ));
+        ui.add_space(6.0);
+        if peers.is_empty() {
+            ui.label("No nodes yet. Peers appear here as soon as sync connects to them.");
+            return;
+        }
+        egui::ScrollArea::both()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new("peers_grid")
+                    .striped(true)
+                    .num_columns(9)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for h in [
+                            "Node",
+                            "Status",
+                            "Client",
+                            "Protocol",
+                            "Height",
+                            "Headers",
+                            "Connected",
+                            "Last seen",
+                            "Error",
+                        ] {
+                            ui.strong(h);
+                        }
+                        ui.end_row();
+                        for p in &peers {
+                            let mono = |t: String| RichText::new(t).monospace().size(11.0);
+                            ui.label(mono(p.addr.to_string()));
+                            let color = match p.state {
+                                PeerState::Connecting => AMBER,
+                                PeerState::Syncing => SKY,
+                                PeerState::Synced => GREEN,
+                                PeerState::Disconnected => MUTED,
+                                PeerState::Fork => RED,
+                            };
+                            chip(ui, p.state.label(), color, 0.0);
+                            let client = if p.user_agent.is_empty() {
+                                "—".to_string()
+                            } else {
+                                p.user_agent.clone()
+                            };
+                            ui.label(mono(client))
+                                .on_hover_text(format!("services {}", p.services));
+                            ui.label(if p.version == 0 {
+                                "—".to_string()
+                            } else {
+                                p.version.to_string()
+                            });
+                            let best = p.best_height.max(p.start_height);
+                            ui.label(if best == 0 {
+                                "—".to_string()
+                            } else {
+                                best.to_string()
+                            });
+                            ui.label(p.headers_received.to_string());
+                            ui.label(fmt_age(p.connected_at.elapsed().as_secs()));
+                            ui.label(format!("{} ago", fmt_age(p.last_seen.elapsed().as_secs())));
+                            if p.error.is_empty() {
+                                ui.label("—");
+                            } else {
+                                ui.label(
+                                    RichText::new(&p.error)
+                                        .color(Color32::from_rgb(220, 60, 60))
+                                        .size(11.0),
+                                )
+                                .on_hover_text(&p.error);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn header_tab(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        if let Some(info) = &s.selected {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(info.height > 0, egui::Button::new("Prev"))
+                    .clicked()
+                {
+                    self.select(info.height - 1);
+                }
+                if ui
+                    .add_enabled(info.height < s.tip.height, egui::Button::new("Next"))
+                    .clicked()
+                {
+                    self.select(info.height + 1);
+                }
+                ui.heading(format!("Block {}", info.height));
+            });
+            ui.add_space(4.0);
+            self.details(ui, info, s);
+        }
+    }
+
+    fn charts_tab(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        let Some(stats) = self.stats.clone() else {
+            ui.label("Building charts…");
+            return;
+        };
+        ui.label(
+            "Estimated from the stored headers. Hashrate = work added over the window ÷ elapsed time \
+             (≈ expected hashes per second). Retarget: difficulty change the network applied at each 2016-block period. \
+             Grey vertical lines mark 1 January of each year.",
+        );
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            reset = ui.button("Reset zoom").clicked();
+            if ui.button("Export CSV").clicked() {
+                let dir = PathBuf::from(&self.datadir).join(format!("{}-charts", self.network.name()));
+                self.export_msg = Some(match export_charts(&stats, &dir) {
+                    Ok(files) => {
+                        sync::log(&format!("exported {} CSV file(s) to {}", files.len(), dir.display()));
+                        Ok(format!("Exported {} CSV file(s) to {}", files.len(), dir.display()))
+                    }
+                    Err(e) => Err(format!("CSV export failed: {}", e)),
+                });
+            }
+            ui.checkbox(&mut self.area_zoom, "Left-drag zooms into an area")
+                .on_hover_text("On: left-drag draws a rectangle and zooms into it. Off: left-drag pans, right-drag zooms into an area.");
+        });
+        if let Some(msg) = &self.export_msg {
+            match msg {
+                Ok(m) => ui.colored_label(Color32::from_rgb(40, 170, 80), m),
+                Err(m) => ui.colored_label(Color32::from_rgb(220, 60, 60), m),
+            };
+        }
+        ui.label(if self.area_zoom {
+            "Left-drag a rectangle on a chart to zoom into that area on the x-axis · the y-axis scales automatically to what is visible · double-click or Reset zoom to return · click the difficulty chart to open that block. Height charts share their x-axis."
+        } else {
+            "Left-drag to pan · right-drag a rectangle to zoom into that area on the x-axis · the y-axis scales automatically to what is visible · double-click or Reset zoom to return · click the difficulty chart to open that block. Height charts share their x-axis."
+        });
+        let area_zoom = self.area_zoom;
+        let mut open_height: Option<u32> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Difficulty");
+                    ui.checkbox(&mut self.chart_log, "log₁₀");
+                    ui.label("Click a point to open that block.");
+                });
+                let log = self.chart_log;
+                let difficulty: Vec<[f64; 2]> = stats
+                    .difficulty
+                    .iter()
+                    .map(|p| [p[0], if log { p[1].log10() } else { p[1] }])
+                    .collect();
+                let selected = s.selected.as_ref().map(|i| i.height as f64);
+                let resp = chart_plot("difficulty", area_zoom, reset)
+                    .link_axis(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .link_cursor(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .x_axis_label("height")
+                    .label_formatter(move |pos| {
+                        let (x, y) = hover_xy(pos);
+                        let d = if log { 10f64.powf(y) } else { y };
+                        Some(format!("height {:.0}\ndifficulty {}", x, fmt_difficulty(d)))
+                    })
+                    .show(ui, |plot| {
+                        year_lines(plot, &stats);
+                        fit_y_to_visible(plot, &[&difficulty], &[]);
+                        plot.line(
+                            Line::new("difficulty", PlotPoints::from(difficulty))
+                                .color(ACCENT)
+                                .width(2.0),
+                        );
+                        if let Some(x) = selected {
+                            plot.vline(
+                                egui_plot::VLine::new("selected", x)
+                                    .color(Color32::from_rgb(220, 120, 0)),
+                            );
+                        }
+                        if plot.response().clicked() {
+                            plot.pointer_coordinate()
+                        } else {
+                            None
+                        }
+                    });
+                if let Some(p) = resp.inner {
+                    open_height = Some(p.x.round().clamp(0.0, s.tip.height as f64) as u32);
+                }
+
+                ui.label("Average block interval (seconds, 144-block window)");
+                chart_plot("interval", area_zoom, reset)
+                    .link_axis(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .link_cursor(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .x_axis_label("height")
+                    .label_formatter(|pos| {
+                        let (x, y) = hover_xy(pos);
+                        Some(format!("height {:.0}\n{:.0} s per block", x, y))
+                    })
+                    .show(ui, |plot| {
+                        year_lines(plot, &stats);
+                        fit_y_to_visible(plot, &[&stats.interval], &[TARGET_BLOCK_SECS]);
+                        plot.line(
+                            Line::new("interval", PlotPoints::from(stats.interval.clone()))
+                                .color(SKY),
+                        );
+                        plot.hline(
+                            egui_plot::HLine::new("target", TARGET_BLOCK_SECS)
+                                .color(Color32::from_rgb(120, 120, 120)),
+                        );
+                    });
+
+                ui.horizontal(|ui| {
+                    ui.label("Estimated network hashrate, by window");
+                    for (_, name, color) in HASHRATE_WINDOWS {
+                        ui.label(RichText::new("■").color(color));
+                        ui.label(name);
+                    }
+                });
+                chart_plot("hashrate", area_zoom, reset)
+                    .link_axis(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .link_cursor(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .x_axis_label("height")
+                    .label_formatter(|pos| {
+                        let (x, y) = hover_xy(pos);
+                        Some(format!(
+                            "height {:.0}\nhashrate {}",
+                            x,
+                            fmt_hashrate(10f64.powf(y))
+                        ))
+                    })
+                    .show(ui, |plot| {
+                        year_lines(plot, &stats);
+                        let series: Vec<&[[f64; 2]]> =
+                            stats.hashrate.iter().map(|s| s.as_slice()).collect();
+                        fit_y_to_visible(plot, &series, &[]);
+                        for (points, (_, name, color)) in
+                            stats.hashrate.iter().zip(HASHRATE_WINDOWS)
+                        {
+                            plot.line(
+                                Line::new(name, PlotPoints::from(points.clone())).color(color),
+                            );
+                        }
+                    });
+
+                ui.label("Difficulty change at each retarget (%)");
+                chart_plot("retarget", area_zoom, reset)
+                    .link_axis(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .link_cursor(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .x_axis_label("height")
+                    .label_formatter(|pos| {
+                        let (x, y) = hover_xy(pos);
+                        Some(format!("height {:.0}\ndifficulty {:+.2} %", x, y))
+                    })
+                    .show(ui, |plot| {
+                        year_lines(plot, &stats);
+                        fit_y_to_visible(plot, &[&stats.retarget], &[0.0]);
+                        plot.hline(
+                            egui_plot::HLine::new("no change", 0.0)
+                                .color(Color32::from_rgb(120, 120, 120)),
+                        );
+                        plot.line(
+                            Line::new("retarget", PlotPoints::from(stats.retarget.clone()))
+                                .color(Color32::from_rgb(45, 200, 190))
+                                .style(egui_plot::LineStyle::Dotted { spacing: 4.0 }),
+                        );
+                    });
+
+                ui.label("Cumulative chainwork (log₂ of total work)");
+                chart_plot("work", area_zoom, reset)
+                    .link_axis(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .link_cursor(
+                        egui::Id::unique("height-charts"),
+                        egui::Vec2b::new(true, false),
+                    )
+                    .x_axis_label("height")
+                    .label_formatter(|pos| {
+                        let (x, y) = hover_xy(pos);
+                        Some(format!("height {:.0}\nlog₂ work {:.2}", x, y))
+                    })
+                    .show(ui, |plot| {
+                        year_lines(plot, &stats);
+                        fit_y_to_visible(plot, &[&stats.cumulative_work], &[]);
+                        plot.line(
+                            Line::new(
+                                "cumulative work",
+                                PlotPoints::from(stats.cumulative_work.clone()),
+                            )
+                            .color(GREEN),
+                        );
+                    });
+
+                ui.label("Blocks per UTC day");
+                chart_plot("per_day", area_zoom, reset)
+                    .x_axis_label("day")
+                    .label_formatter(|pos| {
+                        let (x, y) = hover_xy(pos);
+                        let date = format_time((x as u32).saturating_mul(86_400));
+                        Some(format!("{}\n{:.0} blocks", &date[..10], y))
+                    })
+                    .show(ui, |plot| {
+                        year_lines_by_day(plot, &stats);
+                        fit_y_to_visible(plot, &[&stats.per_day], &[]);
+                        plot.line(
+                            Line::new("blocks per day", PlotPoints::from(stats.per_day.clone()))
+                                .color(AMBER),
+                        );
+                    });
+            });
+        if let Some(h) = open_height {
+            self.select(h);
+            self.tab = Tab::Header;
+        }
+    }
+
+    fn details(&mut self, ui: &mut egui::Ui, info: &HeaderInfo, s: &Snapshot) {
+        let h = &info.header;
+        let mut goto = None;
+        egui::Grid::new("details")
+            .num_columns(2)
+            .striped(true)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                let mono = |t: String| RichText::new(t).monospace();
+
+                ui.label("Hash");
+                ui.horizontal(|ui| {
+                    ui.label(mono(info.hash.to_string()));
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(info.hash.to_string());
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Confirmations");
+                ui.label((s.tip.height - info.height + 1).to_string());
+                ui.end_row();
+
+                ui.label("Previous");
+                if info.height > 0 {
+                    if ui.link(mono(h.prev_blockhash.to_string())).clicked() {
+                        goto = Some(info.height - 1);
+                    }
+                } else {
+                    ui.label("— (genesis)");
+                }
+                ui.end_row();
+
+                ui.label("Next");
+                match s.next {
+                    Some(n) if info.height < s.tip.height => {
+                        if ui.link(mono(n.to_string())).clicked() {
+                            goto = Some(info.height + 1);
+                        }
+                    }
+                    _ => {
+                        ui.label("— (tip)");
+                    }
+                }
+                ui.end_row();
+
+                ui.label("Merkle root");
+                ui.label(mono(h.merkle_root.to_string()));
+                ui.end_row();
+
+                ui.label("Time");
+                ui.label(format!("{} UTC  ({})", format_time(h.time), h.time));
+                ui.end_row();
+
+                ui.label("Version");
+                let bip9 = if (h.version as u32) & 0xe000_0000 == 0x2000_0000 {
+                    // Bits 13-28 are general-purpose (BIP320 version rolling), not deployments.
+                    let bits: Vec<String> = (0..13)
+                        .filter(|b| (h.version as u32) >> b & 1 == 1)
+                        .map(|b| b.to_string())
+                        .collect();
+                    if bits.is_empty() {
+                        "  BIP9".to_string()
+                    } else {
+                        format!("  BIP9, signalling bit {}", bits.join(", "))
+                    }
+                } else {
+                    String::new()
+                };
+                ui.label(format!(
+                    "0x{:08x}  ({}){}",
+                    h.version as u32, h.version, bip9
+                ));
+                ui.end_row();
+
+                ui.label("Bits");
+                ui.label(mono(format!("0x{:08x}", h.bits)));
+                ui.end_row();
+
+                ui.label("Target");
+                ui.label(mono(
+                    h.target().map(u256_hex).unwrap_or_else(|| "invalid".into()),
+                ));
+                ui.end_row();
+
+                ui.label("Difficulty");
+                ui.label(fmt_difficulty(h.difficulty()));
+                ui.end_row();
+
+                ui.label("Nonce");
+                ui.label(format!("{}  (0x{:08x})", h.nonce, h.nonce));
+                ui.end_row();
+
+                ui.label("Chain work");
+                let work = u256_hex(info.chainwork);
+                let work = work.trim_start_matches('0');
+                ui.label(mono(format!(
+                    "0x{}  (2^{:.4})",
+                    work,
+                    info.chainwork.to_f64().log2()
+                )));
+                ui.end_row();
+
+                ui.label("Raw header");
+                let raw: String = h.serialize().iter().map(|b| format!("{:02x}", b)).collect();
+                ui.horizontal(|ui| {
+                    ui.label(mono(format!("{}…", &raw[..48])).weak())
+                        .on_hover_text(&raw);
+                    if ui
+                        .small_button("Copy")
+                        .on_hover_text("copy 80-byte header hex")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(raw.clone());
+                    }
+                });
+                ui.end_row();
+            });
+        if let Some(g) = goto {
+            self.select(g);
+        }
+    }
+}
+
+fn u256_hex(v: U256) -> String {
+    v.0.iter().rev().map(|l| format!("{:016x}", l)).collect()
+}
+
+fn fmt_difficulty(d: f64) -> String {
+    const UNITS: [(f64, &str); 5] = [(1e15, "P"), (1e12, "T"), (1e9, "G"), (1e6, "M"), (1e3, "k")];
+    for (scale, unit) in UNITS {
+        if d >= scale {
+            return format!("{:.3} {} ({:.0})", d / scale, unit, d);
+        }
+    }
+    format!("{:.6}", d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_from_civil_matches_known_dates() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2009, 1, 3) * 86_400, 1_230_940_800);
+        assert_eq!(days_from_civil(2010, 1, 1) * 86_400, 1_262_304_000);
+    }
+
+    #[test]
+    fn visible_y_range_only_fits_visible_points() {
+        let series: [&[[f64; 2]]; 1] = [&[[0.0, 100.0], [5.0, 10.0], [9.0, 20.0], [50.0, 999.0]]];
+        // Only x in 4..=10 counts: y 10..=20, padded by 8% of the span.
+        let (min, max) = visible_y_range(&series, 4.0, 10.0, &[]).unwrap();
+        assert!(
+            (min - 9.2).abs() < 1e-9 && (max - 20.8).abs() < 1e-9,
+            "{}..{}",
+            min,
+            max
+        );
+        // A reference line widens the fit.
+        let (min, max) = visible_y_range(&series, 4.0, 10.0, &[0.0]).unwrap();
+        assert!(
+            (min + 1.6).abs() < 1e-9 && (max - 21.6).abs() < 1e-9,
+            "{}..{}",
+            min,
+            max
+        );
+        // Nothing visible and no reference: no fit.
+        assert_eq!(visible_y_range(&series, 100.0, 200.0, &[]), None);
+        // A flat visible stretch still gets a usable range.
+        assert_eq!(visible_y_range(&series, 5.0, 5.0, &[]), Some((9.0, 11.0)));
+    }
+
+    #[test]
+    fn csv_export_writes_every_series() {
+        let stats = Stats {
+            difficulty: vec![[1.0, 1.0], [2.0, 4.5]],
+            interval: vec![[2.0, 600.0]],
+            hashrate: vec![vec![[2.0, 3.0]], vec![], vec![]],
+            per_day: vec![[14_247.0, 144.0]],
+            years: vec![(100, 2010, days_from_civil(2010, 1, 1) as f64)],
+            ..Default::default()
+        };
+        let csvs = chart_csvs(&stats);
+        assert_eq!(csvs.len(), 7);
+        let difficulty = &csvs.iter().find(|(n, _)| *n == "difficulty.csv").unwrap().1;
+        assert_eq!(difficulty, "height,difficulty\n1,1\n2,4.5\n");
+        let hashrate = &csvs.iter().find(|(n, _)| *n == "hashrate.csv").unwrap().1;
+        assert!(hashrate.contains("2,1000,,\n"), "{}", hashrate);
+        let per_day = &csvs
+            .iter()
+            .find(|(n, _)| *n == "blocks_per_day.csv")
+            .unwrap()
+            .1;
+        assert!(per_day.contains("2009-01-03,144\n"), "{}", per_day);
+
+        let dir = std::env::temp_dir().join(format!("bithead-csv-{}", std::process::id()));
+        let files = export_charts(&stats, &dir).unwrap();
+        assert_eq!(files.len(), 7);
+        assert!(dir.join("difficulty.csv").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
