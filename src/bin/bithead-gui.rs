@@ -242,11 +242,17 @@ fn main() -> eframe::Result {
     let tab = initial_tab();
     let txproof = initial_txproof();
     let screenshot = initial_screenshot();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("BitHead")
+        .with_inner_size([1200.0, 800.0])
+        .with_min_inner_size([800.0, 500.0]);
+    if screenshot.is_some() {
+        // Paint off-screen: a pending screenshot still renders a frame,
+        // without popping a window up on the user's desktop.
+        viewport = viewport.with_visible(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("BitHead")
-            .with_inner_size([1200.0, 800.0])
-            .with_min_inner_size([800.0, 500.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -1000,7 +1006,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui, snap: Option<&Snapshot>) {
         egui::Panel::top("controls").show(ui, |ui| {
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 // Brand mark: an orange tile with the Bitcoin sign.
                 let (tile, _) =
                     ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
@@ -1495,73 +1501,82 @@ impl App {
             .map(|c| c.iter().collect::<String>())
             .collect::<Vec<_>>()
             .join(" ");
-        let field_col_width = ((ui.available_width() - 32.0) / 2.0).max(48.0);
-        egui::Grid::new("txproof_fields")
-            .striped(true)
-            .min_col_width(field_col_width)
-            .max_col_width(field_col_width)
-            .show(ui, |ui| {
-                ui.label(RichText::new("1 · Transaction count").strong().color(SKY));
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(view.proof.tx_count.to_string())
-                            .strong()
-                            .color(SKY),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Total transactions in the block. The full Merkle tree is built \
+        // Fixed label gutter, explanation takes the rest of the width.
+        let label_w = 210.0;
+        let value_w = (ui.available_width() - label_w - 24.0).max(140.0);
+        let field =
+            |ui: &mut egui::Ui, name: String, color: Color32, add: &dyn Fn(&mut egui::Ui)| {
+                ui.horizontal(|ui| {
+                    ui.scope(|ui| {
+                        ui.set_min_width(label_w);
+                        ui.set_max_width(label_w);
+                        ui.label(RichText::new(name).strong().color(color));
+                    });
+                    ui.scope(|ui| {
+                        ui.set_min_width(value_w);
+                        ui.set_max_width(value_w);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            add(ui);
+                        });
+                    });
+                });
+                ui.separator();
+            };
+        field(ui, "1 · Transaction count".to_string(), SKY, &|ui| {
+            ui.label(
+                RichText::new(view.proof.tx_count.to_string())
+                    .strong()
+                    .color(SKY),
+            );
+            ui.label(
+                RichText::new(
+                    "Total transactions in the block. The full Merkle tree is built \
                              over this many leaves, even though only a few are proven here.",
-                        )
-                        .color(MUTED),
+                )
+                .color(MUTED),
+            );
+        });
+        field(
+            ui,
+            format!("2 · Hashes ({})", view.proof.hashes.len()),
+            AMBER,
+            &|ui| {
+                for (i, h) in view.proof.hashes.iter().enumerate() {
+                    ui.label(
+                        RichText::new(format!("#{}  {}", i, h))
+                            .monospace()
+                            .color(AMBER),
                     );
-                });
-                ui.end_row();
+                }
                 ui.label(
-                    RichText::new(format!("2 · Hashes ({})", view.proof.hashes.len()))
-                        .strong()
-                        .color(AMBER),
-                );
-                ui.vertical(|ui| {
-                    for (i, h) in view.proof.hashes.iter().enumerate() {
-                        ui.label(
-                            RichText::new(format!("#{}  {}", i, h))
-                                .monospace()
-                                .color(AMBER),
-                        );
-                    }
-                    ui.label(
-                        RichText::new(
-                            "Merkle nodes supplied by the prover. Rebuilding the tree consumes \
+                    RichText::new(
+                        "Merkle nodes supplied by the prover. Rebuilding the tree consumes \
                              them in the order the flag bits demand.",
-                        )
-                        .color(MUTED),
-                    );
-                });
-                ui.end_row();
-                ui.label(RichText::new("3 · Flag bits").strong().color(VIOLET));
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(if bit_string.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            bit_string.clone()
-                        })
-                        .monospace()
-                        .color(VIOLET),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "One bit per visited node, in preorder ({} of {} bits used). \
+                    )
+                    .color(MUTED),
+                );
+            },
+        );
+        field(ui, "3 · Flag bits".to_string(), VIOLET, &|ui| {
+            ui.label(
+                RichText::new(if bit_string.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    bit_string.clone()
+                })
+                .monospace()
+                .color(VIOLET),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "One bit per visited node, in preorder ({} of {} bits used). \
                              1 = this subtree contains a matched transaction, expand it; \
                              0 = no match here, take the next supplied hash instead.",
-                            bits_used, bits_total
-                        ))
-                        .color(MUTED),
-                    );
-                });
-                ui.end_row();
-            });
+                    bits_used, bits_total
+                ))
+                .color(MUTED),
+            );
+        });
         ui.add_space(8.0);
         match &view.extraction {
             Err(e) => {
@@ -1823,75 +1838,124 @@ impl App {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Nine columns share the full page width (cell margins
-                // included) and never exceed it, whatever the window size.
-                let col_width = ((ui.available_width() - 9.0 * 12.0 - 16.0) / 9.0).max(48.0);
-                egui::Grid::new("peers_grid")
-                    .striped(true)
-                    .num_columns(9)
-                    .min_col_width(col_width)
-                    .max_col_width(col_width)
-                    .spacing([12.0, 4.0])
-                    .show(ui, |ui| {
-                        for h in [
-                            "Node",
-                            "Status",
-                            "Client",
-                            "Protocol",
-                            "Height",
-                            "Headers",
-                            "Connected",
-                            "Last seen",
-                            "Error",
-                        ] {
-                            ui.strong(h);
-                        }
-                        ui.end_row();
-                        for p in &peers {
-                            let mono = |t: String| RichText::new(t).monospace().size(11.0);
-                            ui.label(mono(p.addr.to_string()));
-                            let color = match p.state {
-                                PeerState::Connecting => AMBER,
-                                PeerState::Syncing => SKY,
-                                PeerState::Synced => GREEN,
-                                PeerState::Disconnected => MUTED,
-                                PeerState::Fork => RED,
-                            };
-                            ui.label(RichText::new(p.state.label()).color(color));
-                            let client = if p.user_agent.is_empty() {
-                                "—".to_string()
-                            } else {
-                                p.user_agent.clone()
-                            };
-                            ui.label(mono(client))
-                                .on_hover_text(format!("services {}", p.services));
-                            ui.label(if p.version == 0 {
-                                "—".to_string()
-                            } else {
-                                p.version.to_string()
-                            });
-                            let best = p.best_height.max(p.start_height);
-                            ui.label(if best == 0 {
-                                "—".to_string()
-                            } else {
-                                best.to_string()
-                            });
-                            ui.label(p.headers_received.to_string());
-                            ui.label(fmt_age(p.connected_at.elapsed().as_secs()));
-                            ui.label(format!("{} ago", fmt_age(p.last_seen.elapsed().as_secs())));
-                            if p.error.is_empty() {
-                                ui.label("—");
-                            } else {
-                                ui.label(
-                                    RichText::new(&p.error)
-                                        .color(Color32::from_rgb(220, 60, 60))
-                                        .size(11.0),
-                                )
-                                .on_hover_text(&p.error);
-                            }
-                            ui.end_row();
-                        }
+                // Proportional columns over the full page width: wide
+                // fields (node, client, error) get more room than short
+                // numeric ones, and the table never exceeds the page.
+                let fractions = [0.17, 0.10, 0.17, 0.08, 0.09, 0.08, 0.09, 0.09, 0.13];
+                let avail = ui.available_width() - 12.0 * (fractions.len() - 1) as f32;
+                let col_w = |i: usize| (avail * fractions[i]).max(44.0);
+                let cell = |ui: &mut egui::Ui, i: usize, add: &dyn Fn(&mut egui::Ui)| {
+                    ui.scope(|ui| {
+                        ui.set_min_width(col_w(i));
+                        ui.set_max_width(col_w(i));
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            add(ui);
+                        });
                     });
+                };
+                egui::Frame::new()
+                    .fill(RAISED)
+                    .inner_margin(egui::Margin::symmetric(6, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (i, h) in [
+                                "Node",
+                                "Status",
+                                "Client",
+                                "Protocol",
+                                "Height",
+                                "Headers",
+                                "Connected",
+                                "Last seen",
+                                "Error",
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                cell(ui, i, &|ui| {
+                                    ui.label(RichText::new(*h).strong().size(12.5).color(TEXT));
+                                });
+                            }
+                        });
+                    });
+                let mut stripe = false;
+                for p in &peers {
+                    stripe = !stripe;
+                    let fill = if stripe {
+                        Color32::from_rgb(21, 29, 38)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    egui::Frame::new()
+                        .fill(fill)
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let mono = |t: String| RichText::new(t).monospace().size(11.0);
+                                cell(ui, 0, &|ui| {
+                                    ui.label(mono(p.addr.to_string()));
+                                });
+                                cell(ui, 1, &|ui| {
+                                    let color = match p.state {
+                                        PeerState::Connecting => AMBER,
+                                        PeerState::Syncing => SKY,
+                                        PeerState::Synced => GREEN,
+                                        PeerState::Disconnected => MUTED,
+                                        PeerState::Fork => RED,
+                                    };
+                                    ui.label(RichText::new(p.state.label()).color(color));
+                                });
+                                cell(ui, 2, &|ui| {
+                                    let client = if p.user_agent.is_empty() {
+                                        "—".to_string()
+                                    } else {
+                                        p.user_agent.clone()
+                                    };
+                                    ui.label(mono(client))
+                                        .on_hover_text(format!("services {}", p.services));
+                                });
+                                cell(ui, 3, &|ui| {
+                                    ui.label(if p.version == 0 {
+                                        "—".to_string()
+                                    } else {
+                                        p.version.to_string()
+                                    });
+                                });
+                                cell(ui, 4, &|ui| {
+                                    let best = p.best_height.max(p.start_height);
+                                    ui.label(if best == 0 {
+                                        "—".to_string()
+                                    } else {
+                                        best.to_string()
+                                    });
+                                });
+                                cell(ui, 5, &|ui| {
+                                    ui.label(p.headers_received.to_string());
+                                });
+                                cell(ui, 6, &|ui| {
+                                    ui.label(fmt_age(p.connected_at.elapsed().as_secs()));
+                                });
+                                cell(ui, 7, &|ui| {
+                                    ui.label(format!(
+                                        "{} ago",
+                                        fmt_age(p.last_seen.elapsed().as_secs())
+                                    ));
+                                });
+                                cell(ui, 8, &|ui| {
+                                    if p.error.is_empty() {
+                                        ui.label("—");
+                                    } else {
+                                        ui.label(
+                                            RichText::new(&p.error)
+                                                .color(Color32::from_rgb(220, 60, 60))
+                                                .size(11.0),
+                                        )
+                                        .on_hover_text(&p.error);
+                                    }
+                                });
+                            });
+                        });
+                }
             });
     }
 
@@ -2161,126 +2225,136 @@ impl App {
     fn details(&mut self, ui: &mut egui::Ui, info: &HeaderInfo, s: &Snapshot) {
         let h = &info.header;
         let mut goto = None;
-        // Both columns share the full page width (cell margins included)
-        // and wrap instead of overflowing, whatever the window size.
-        let col_width = ((ui.available_width() - 48.0) / 2.0).max(48.0);
-        egui::Grid::new("details")
-            .num_columns(2)
-            .min_col_width(col_width)
-            .max_col_width(col_width)
-            .striped(true)
-            .spacing([16.0, 4.0])
-            .show(ui, |ui| {
-                let mono = |t: String| RichText::new(t).monospace();
-
-                ui.label("Hash");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(mono(info.hash.to_string()));
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(info.hash.to_string());
-                    }
+        let mono = |t: String| RichText::new(t).monospace();
+        // Fixed label gutter, value takes the rest of the page width,
+        // with alternating row shading.
+        let mut stripe = false;
+        let mut row = |ui: &mut egui::Ui, name: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+            stripe = !stripe;
+            let fill = if stripe {
+                Color32::from_rgb(21, 29, 38)
+            } else {
+                Color32::TRANSPARENT
+            };
+            egui::Frame::new()
+                .fill(fill)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.scope(|ui| {
+                            ui.set_min_width(170.0);
+                            ui.set_max_width(170.0);
+                            ui.label(name);
+                        });
+                        add(ui);
+                    });
                 });
-                ui.end_row();
+        };
 
-                ui.label("Confirmations");
-                ui.label((s.tip.height - info.height + 1).to_string());
-                ui.end_row();
-
-                ui.label("Previous");
-                if info.height > 0 {
-                    if ui.link(mono(h.prev_blockhash.to_string())).clicked() {
-                        goto = Some(info.height - 1);
-                    }
-                } else {
-                    ui.label("— (genesis)");
+        row(ui, "Hash", &mut |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(mono(info.hash.to_string()));
+                if ui.small_button("Copy").clicked() {
+                    ui.ctx().copy_text(info.hash.to_string());
                 }
-                ui.end_row();
-
-                ui.label("Next");
-                match s.next {
-                    Some(n) if info.height < s.tip.height => {
-                        if ui.link(mono(n.to_string())).clicked() {
-                            goto = Some(info.height + 1);
-                        }
-                    }
-                    _ => {
-                        ui.label("— (tip)");
-                    }
-                }
-                ui.end_row();
-
-                ui.label("Merkle root");
-                ui.label(mono(h.merkle_root.to_string()));
-                ui.end_row();
-
-                ui.label("Time");
-                ui.label(format!("{} UTC  ({})", format_time(h.time), h.time));
-                ui.end_row();
-
-                ui.label("Version");
-                let bip9 = if (h.version as u32) & 0xe000_0000 == 0x2000_0000 {
-                    // Bits 13-28 are general-purpose (BIP320 version rolling), not deployments.
-                    let bits: Vec<String> = (0..13)
-                        .filter(|b| (h.version as u32) >> b & 1 == 1)
-                        .map(|b| b.to_string())
-                        .collect();
-                    if bits.is_empty() {
-                        "  BIP9".to_string()
-                    } else {
-                        format!("  BIP9, signalling bit {}", bits.join(", "))
-                    }
-                } else {
-                    String::new()
-                };
-                ui.label(format!(
-                    "0x{:08x}  ({}){}",
-                    h.version as u32, h.version, bip9
-                ));
-                ui.end_row();
-
-                ui.label("Bits");
-                ui.label(mono(format!("0x{:08x}", h.bits)));
-                ui.end_row();
-
-                ui.label("Target");
-                ui.label(mono(
-                    h.target().map(u256_hex).unwrap_or_else(|| "invalid".into()),
-                ));
-                ui.end_row();
-
-                ui.label("Difficulty");
-                ui.label(fmt_difficulty(h.difficulty()));
-                ui.end_row();
-
-                ui.label("Nonce");
-                ui.label(format!("{}  (0x{:08x})", h.nonce, h.nonce));
-                ui.end_row();
-
-                ui.label("Chain work");
-                let work = u256_hex(info.chainwork);
-                let work = work.trim_start_matches('0');
-                ui.label(mono(format!(
-                    "0x{}  (2^{:.4})",
-                    work,
-                    info.chainwork.to_f64().log2()
-                )));
-                ui.end_row();
-
-                ui.label("Raw header");
-                let raw: String = h.serialize().iter().map(|b| format!("{:02x}", b)).collect();
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(mono(format!("{}…", &raw[..48])).weak())
-                        .on_hover_text(&raw);
-                    if ui
-                        .small_button("Copy")
-                        .on_hover_text("copy 80-byte header hex")
-                        .clicked()
-                    {
-                        ui.ctx().copy_text(raw.clone());
-                    }
-                });
-                ui.end_row();
             });
+        });
+
+        row(ui, "Confirmations", &mut |ui| {
+            ui.label((s.tip.height - info.height + 1).to_string());
+        });
+
+        row(ui, "Previous", &mut |ui| {
+            if info.height > 0 {
+                if ui.link(mono(h.prev_blockhash.to_string())).clicked() {
+                    goto = Some(info.height - 1);
+                }
+            } else {
+                ui.label("— (genesis)");
+            }
+        });
+
+        row(ui, "Next", &mut |ui| match s.next {
+            Some(n) if info.height < s.tip.height => {
+                if ui.link(mono(n.to_string())).clicked() {
+                    goto = Some(info.height + 1);
+                }
+            }
+            _ => {
+                ui.label("— (tip)");
+            }
+        });
+
+        row(ui, "Merkle root", &mut |ui| {
+            ui.label(mono(h.merkle_root.to_string()));
+        });
+        row(ui, "Time", &mut |ui| {
+            ui.label(format!("{} UTC  ({})", format_time(h.time), h.time));
+        });
+        row(ui, "Version", &mut |ui| {
+            let bip9 = if (h.version as u32) & 0xe000_0000 == 0x2000_0000 {
+                // Bits 13-28 are general-purpose (BIP320 version rolling), not deployments.
+                let bits: Vec<String> = (0..13)
+                    .filter(|b| (h.version as u32) >> b & 1 == 1)
+                    .map(|b| b.to_string())
+                    .collect();
+                if bits.is_empty() {
+                    "  BIP9".to_string()
+                } else {
+                    format!("  BIP9, signalling bit {}", bits.join(", "))
+                }
+            } else {
+                String::new()
+            };
+            ui.label(format!(
+                "0x{:08x}  ({}){}",
+                h.version as u32, h.version, bip9
+            ));
+        });
+        row(ui, "Bits", &mut |ui| {
+            ui.label(mono(format!("0x{:08x}", h.bits)));
+        });
+        row(ui, "Target", &mut |ui| {
+            ui.label(mono(
+                h.target().map(u256_hex).unwrap_or_else(|| "invalid".into()),
+            ));
+        });
+        row(ui, "Difficulty", &mut |ui| {
+            ui.label(fmt_difficulty(h.difficulty()));
+        });
+        row(ui, "Nonce", &mut |ui| {
+            ui.label(format!("{}  (0x{:08x})", h.nonce, h.nonce));
+        });
+        row(ui, "Chain work", &mut |ui| {
+            let work = u256_hex(info.chainwork);
+            let work = work.trim_start_matches('0');
+            ui.label(mono(format!(
+                "0x{}  (2^{:.4})",
+                work,
+                info.chainwork.to_f64().log2()
+            )));
+        });
+
+        row(ui, "Raw header", &mut |ui| {
+            let raw: String = h.serialize().iter().map(|b| format!("{:02x}", b)).collect();
+            ui.horizontal_wrapped(|ui| {
+                // Show as much of the raw hex as fits on one line.
+                let fit = ((ui.available_width() - 64.0) / 7.5).clamp(16.0, 160.0) as usize;
+                if fit >= raw.len() {
+                    ui.label(mono(raw.clone()).weak());
+                } else {
+                    ui.label(mono(format!("{}…", &raw[..fit])).weak())
+                        .on_hover_text(&raw);
+                }
+                if ui
+                    .small_button("Copy")
+                    .on_hover_text("copy 80-byte header hex")
+                    .clicked()
+                {
+                    ui.ctx().copy_text(raw.clone());
+                }
+            });
+        });
         if let Some(g) = goto {
             self.select(g);
         }
