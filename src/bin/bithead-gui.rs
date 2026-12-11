@@ -8,6 +8,7 @@ use bithead::params::Network;
 use bithead::sync::{
     self, PeerState, Phase, SharedChain, SyncOptions, SyncStatus, format_time, lock,
 };
+use bithead::txoutproof::{Extraction, NodeKind, TxOutProof, TxOutProofError};
 use bithead::uint::U256;
 use eframe::egui::{self, Color32, RichText};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -28,12 +29,6 @@ const RECENT_HEADERS: u32 = 100;
 const CHART_POINTS: u32 = 1500;
 const INTERVAL_WINDOW: u32 = 144;
 const TARGET_BLOCK_SECS: f64 = 600.0;
-const NOTIFY_MODES: [(Notify, &str); 4] = [
-    (Notify::Both, "Sound + speech"),
-    (Notify::Sound, "Sound"),
-    (Notify::Speech, "Speech"),
-    (Notify::Off, "Silent"),
-];
 
 // Palette: near-black blue-grey surfaces, one warm accent, clear status hues.
 const INK: Color32 = Color32::from_rgb(10, 14, 19);
@@ -48,6 +43,7 @@ const SKY: Color32 = Color32::from_rgb(66, 165, 245);
 const GREEN: Color32 = Color32::from_rgb(52, 199, 123);
 const AMBER: Color32 = Color32::from_rgb(245, 176, 65);
 const RED: Color32 = Color32::from_rgb(239, 83, 80);
+const VIOLET: Color32 = Color32::from_rgb(167, 139, 250);
 
 /// Install the app theme on the egui context.
 fn install_theme(ctx: &egui::Context) {
@@ -60,7 +56,9 @@ fn install_theme(ctx: &egui::Context) {
     v.weak_text_color = Some(MUTED);
     v.hyperlink_color = SKY;
     v.selection.bg_fill = ACCENT;
-    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    // Selected text itself is drawn with this stroke colour: black on
+    // the orange selection background, so it stays readable.
+    v.selection.stroke = egui::Stroke::new(1.0, INK);
     v.window_corner_radius = egui::CornerRadius::same(10);
     v.menu_corner_radius = egui::CornerRadius::same(8);
     let widget = |bg: Color32, fg: Color32, radius: u8| egui::style::WidgetVisuals {
@@ -120,17 +118,150 @@ fn chip(ui: &mut egui::Ui, text: &str, color: Color32, pulse: f32) {
         });
 }
 
+/// Data directory from `-d`/`--datadir`, or the default (`~/.bithead`).
+fn initial_datadir() -> String {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "-h" || arg == "--help" {
+            println!(
+                "bithead-gui - Bitcoin block header sync (GUI)\n\nUSAGE:\n    bithead-gui [OPTIONS]\n\nOPTIONS:\n    -d, --datadir <DIR>        Directory for header storage  [default: ~/.bithead]\n    --peers <N>, --max-peers <N> Max peers connected in parallel  [default: 8]\n    --tab <TAB>                Start on a tab: header | txoutproof | charts | peers\n    --txproof <HEX>            Fill (and validate) a txoutproof on startup\n    --screenshot <PATH.png>    Save a PNG screenshot after loading, then exit\n    --screenshot-delay <SECS>  Delay before the screenshot [default: 8]\n    --screenshot-scroll <PX>   Charts scroll offset for the screenshot\n    -h, --help                 Print this help\n"
+            );
+            std::process::exit(0);
+        } else if arg == "-d" || arg == "--datadir" {
+            if let Some(dir) = args.next() {
+                return dir;
+            }
+        } else if let Some(dir) = arg.strip_prefix("--datadir=") {
+            return dir.to_string();
+        }
+    }
+    bithead::default_datadir().to_string_lossy().into_owned()
+}
+
+/// Max simultaneous peers from `--peers`/`--max-peers`, or the default.
+fn initial_max_peers() -> String {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--peers" || arg == "--max-peers" {
+            if let Some(n) = args.next() {
+                return n;
+            }
+        } else if let Some(n) = arg
+            .strip_prefix("--peers=")
+            .or_else(|| arg.strip_prefix("--max-peers="))
+        {
+            return n.to_string();
+        }
+    }
+    bithead::node::DEFAULT_PEERS.to_string()
+}
+
+/// Starting tab from `--tab`, or the header tab.
+fn initial_tab() -> Tab {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let value = if arg == "--tab" {
+            args.next()
+        } else {
+            arg.strip_prefix("--tab=").map(str::to_string)
+        };
+        if let Some(value) = value {
+            return match value.to_ascii_lowercase().as_str() {
+                "txoutproof" | "tx-out-proof" | "proof" => Tab::TxOutProof,
+                "charts" => Tab::Charts,
+                "peers" => Tab::Peers,
+                _ => Tab::Header,
+            };
+        }
+    }
+    Tab::Header
+}
+
+/// Preset txoutproof hex from `--txproof`, if given.
+fn initial_txproof() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--txproof" {
+            return args.next();
+        } else if let Some(hex) = arg.strip_prefix("--txproof=") {
+            return Some(hex.to_string());
+        }
+    }
+    None
+}
+
+/// A requested startup screenshot (see `--screenshot`).
+struct ScreenshotJob {
+    path: String,
+    delay: Duration,
+    scroll: Option<f32>,
+}
+
+/// Screenshot options from `--screenshot[=PATH]`, `--screenshot-delay`
+/// and `--screenshot-scroll`; `None` unless `--screenshot` is given.
+fn initial_screenshot() -> Option<ScreenshotJob> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut path = None;
+    let mut delay_secs = 8.0f32;
+    let mut scroll = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let inline = |name: &str| arg.strip_prefix(&format!("{}=", name)).map(str::to_string);
+        if arg == "--screenshot" {
+            i += 1;
+            path = args.get(i).cloned();
+        } else if let Some(p) = inline("--screenshot") {
+            path = Some(p);
+        } else if arg == "--screenshot-delay" {
+            i += 1;
+            delay_secs = args
+                .get(i)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(delay_secs);
+        } else if let Some(v) = inline("--screenshot-delay") {
+            delay_secs = v.parse().unwrap_or(delay_secs);
+        } else if arg == "--screenshot-scroll" {
+            i += 1;
+            scroll = args.get(i).and_then(|v| v.parse().ok());
+        } else if let Some(v) = inline("--screenshot-scroll") {
+            scroll = v.parse().ok();
+        }
+        i += 1;
+    }
+    path.map(|path| ScreenshotJob {
+        path,
+        delay: Duration::from_secs_f32(delay_secs.max(0.0)),
+        scroll,
+    })
+}
+
 fn main() -> eframe::Result {
+    let datadir = initial_datadir();
+    let max_peers = initial_max_peers();
+    let tab = initial_tab();
+    let txproof = initial_txproof();
+    let screenshot = initial_screenshot();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_title("BitHead")
             .with_inner_size([1200.0, 800.0])
             .with_min_inner_size([800.0, 500.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "bithead",
+        "BitHead",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(
+                cc,
+                datadir.clone(),
+                max_peers.clone(),
+                tab,
+                txproof.clone(),
+                screenshot,
+            )))
+        }),
     )
 }
 
@@ -148,6 +279,7 @@ struct SyncRunner {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Header,
+    TxOutProof,
     Charts,
     Peers,
 }
@@ -165,16 +297,15 @@ fn hover_xy(pos: &egui_plot::HoverPosition<'_>) -> (f64, f64) {
     }
 }
 
-const CHART_HEIGHT: f32 = 240.0;
-
 /// A chart plot with area zoom configured. With `area_zoom`, left-drag draws
 /// the zoom rectangle; otherwise left-drag pans and right-drag draws it.
 /// Only the x-axis zooms: the y-axis is fitted automatically to the visible
 /// x-range by [`fit_y_to_visible`], so a zoomed area always fills the height.
 /// Scroll-wheel page scrolling stays with the surrounding scroll area.
-fn chart_plot(name: &str, area_zoom: bool, reset: bool) -> Plot<'_> {
+fn chart_plot(name: &str, area_zoom: bool, reset: bool, width: f32, height: f32) -> Plot<'_> {
     let plot = Plot::new(name)
-        .height(CHART_HEIGHT)
+        .width(width)
+        .height(height)
         .allow_scroll(false)
         .allow_zoom(egui::Vec2b::new(true, false))
         .allow_boxed_zoom(true)
@@ -498,7 +629,8 @@ fn fmt_hashrate(h: f64) -> String {
 struct App {
     network: Network,
     datadir: String,
-    connect: String,
+    /// Maximum simultaneous peers, as text (default `8`, not a ceiling).
+    max_peers: String,
     notify: Notify,
     lang: &'static Language,
     slot: ChainSlot,
@@ -510,6 +642,15 @@ struct App {
 
     query: String,
     query_error: Option<String>,
+    txproof_input: String,
+    txproof_error: Option<String>,
+    txproof_view: Option<TxProofView>,
+    /// A `--txproof` preset still waiting for the chain to load.
+    txproof_preset_pending: bool,
+    screenshot_path: Option<String>,
+    screenshot_at: Option<Instant>,
+    screenshot_requested: bool,
+    screenshot_scroll: Option<f32>,
     selected: Option<u32>,
     follow_tip: bool,
     tab: Tab,
@@ -526,7 +667,14 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> App {
+    fn new(
+        cc: &eframe::CreationContext,
+        datadir: String,
+        max_peers: String,
+        tab: Tab,
+        txproof_preset: Option<String>,
+        screenshot: Option<ScreenshotJob>,
+    ) -> App {
         install_theme(&cc.egui_ctx);
         let logs = Arc::new(Mutex::new(VecDeque::new()));
         let sink_logs = Arc::clone(&logs);
@@ -541,13 +689,20 @@ impl App {
             ctx.request_repaint();
         });
 
-        let datadir = "data".to_string();
+        let (screenshot_path, screenshot_at, screenshot_scroll) = match &screenshot {
+            Some(job) => (
+                Some(job.path.clone()),
+                Some(Instant::now() + job.delay),
+                job.scroll,
+            ),
+            None => (None, None, None),
+        };
         let network = Network::Mainnet;
         App {
             slot: Self::load(network, &datadir),
             network,
             datadir,
-            connect: String::new(),
+            max_peers,
             notify: Notify::Both,
             lang: Language::by_code("en").unwrap(),
             runner: None,
@@ -556,9 +711,17 @@ impl App {
             logs,
             query: String::new(),
             query_error: None,
+            screenshot_path,
+            screenshot_at,
+            screenshot_requested: false,
+            screenshot_scroll,
+            txproof_preset_pending: txproof_preset.is_some(),
+            txproof_input: txproof_preset.unwrap_or_default(),
+            txproof_error: None,
+            txproof_view: None,
             selected: None,
             follow_tip: true,
-            tab: Tab::Header,
+            tab,
             chart_log: true,
             area_zoom: true,
             export_msg: None,
@@ -604,12 +767,6 @@ impl App {
         let Some(chain) = self.chain().cloned() else {
             return;
         };
-        let connect: Vec<String> = self
-            .connect
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
         if self.notify.speech() && announce::speech_engine().is_none() {
             sync::log(
                 "warning: no speech engine found (install piper, pico2wave, espeak-ng or speech-dispatcher); announcing without speech",
@@ -620,13 +777,31 @@ impl App {
                 announce::describe_voice(self.lang)
             ));
         }
+        let peers = match self
+            .max_peers
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+        {
+            Some(n) => bithead::node::effective_peers(n),
+            None => {
+                sync::log(&format!(
+                    "invalid max peers '{}', using default {}",
+                    self.max_peers,
+                    bithead::node::DEFAULT_PEERS
+                ));
+                bithead::node::DEFAULT_PEERS
+            }
+        };
         let opts = SyncOptions {
+            peers,
             announce: Announcer::new(self.notify, self.lang),
             ..Default::default()
         };
         let thread_opts = opts.clone();
         sync::log(&format!("starting {} sync", self.network));
-        let handle = thread::spawn(move || bithead::node::run(&chain, connect, &thread_opts));
+        let handle = thread::spawn(move || bithead::node::run(&chain, Vec::new(), &thread_opts));
         self.runner = Some(SyncRunner { opts, handle });
     }
 
@@ -664,6 +839,10 @@ impl App {
                     }
                     Err(_) => ChainSlot::Failed("loader thread panicked".into()),
                 };
+                if self.txproof_preset_pending && matches!(self.slot, ChainSlot::Ready(_)) {
+                    self.txproof_preset_pending = false;
+                    self.run_txproof();
+                }
                 // Launch path: begin syncing without waiting for a click.
                 // The flag is consumed here, so a manual Stop is not undone.
                 if self.auto_start_on_load && matches!(self.slot, ChainSlot::Ready(_)) {
@@ -725,6 +904,20 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_background();
+        if !self.screenshot_requested
+            && let (Some(path), Some(at)) = (&self.screenshot_path, self.screenshot_at)
+            && Instant::now() >= at
+        {
+            self.screenshot_requested = true;
+            let path = path.clone();
+            ui.ctx().request_screenshot(move |image| {
+                if let Err(e) = write_png(&path, &image) {
+                    eprintln!("screenshot: cannot write {}: {}", path, e);
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
+            });
+        }
         let busy = self.running() || matches!(self.slot, ChainSlot::Loading(_));
         ui.ctx()
             .request_repaint_after(Duration::from_millis(if busy { 100 } else { 1000 }));
@@ -791,6 +984,18 @@ struct Snapshot {
     path: String,
 }
 
+/// A parsed txoutproof with its extraction and chain validation, as
+/// shown in the TxOutProof tab. `block` is the matching current-chain
+/// header, when the recomputed Merkle root was found in it.
+struct TxProofView {
+    raw: Vec<u8>,
+    /// Present when the input was a full `merkleblock`.
+    header: Option<bithead::header::BlockHeader>,
+    proof: TxOutProof,
+    extraction: Result<Extraction, TxOutProofError>,
+    block: Option<HeaderInfo>,
+}
+
 impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui, snap: Option<&Snapshot>) {
         egui::Panel::top("controls").show(ui, |ui| {
@@ -807,12 +1012,12 @@ impl App {
                     egui::FontId::proportional(19.0),
                     INK,
                 );
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("bithead").strong().size(17.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("BitHead").strong().color(MUTED).size(17.0));
                     ui.label(
                         RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                             .color(MUTED)
-                            .size(10.5),
+                            .size(13.0),
                     );
                 });
                 ui.separator();
@@ -835,24 +1040,25 @@ impl App {
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         self.reload();
                     }
-                    ui.label("Peers");
+                    ui.label("Max peers");
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.connect)
-                            .hint_text("DNS seeds (or host:port, …)")
-                            .desired_width(200.0),
+                        egui::TextEdit::singleline(&mut self.max_peers)
+                            .hint_text("8")
+                            .desired_width(48.0),
                     );
                     ui.separator();
-                    let mode_label = NOTIFY_MODES
-                        .iter()
-                        .find(|(m, _)| *m == self.notify)
-                        .map_or("", |(_, l)| l);
-                    egui::ComboBox::from_id_salt("notify")
-                        .selected_text(mode_label.to_string())
-                        .show_ui(ui, |ui| {
-                            for (mode, label) in NOTIFY_MODES {
-                                ui.selectable_value(&mut self.notify, mode, label);
-                            }
-                        });
+                    let mut sound = self.notify.sound();
+                    let mut speech = self.notify.speech();
+                    let sound_changed = ui.checkbox(&mut sound, "Sound").changed();
+                    let speech_changed = ui.checkbox(&mut speech, "Speech").changed();
+                    if sound_changed || speech_changed {
+                        self.notify = match (sound, speech) {
+                            (true, true) => Notify::Both,
+                            (true, false) => Notify::Sound,
+                            (false, true) => Notify::Speech,
+                            (false, false) => Notify::Off,
+                        };
+                    }
                     egui::ComboBox::from_id_salt("lang")
                         .selected_text(self.lang.name)
                         .show_ui(ui, |ui| {
@@ -1048,6 +1254,7 @@ impl App {
             let mut chosen = None;
             for (tab, label) in [
                 (Tab::Header, "Header".to_string()),
+                (Tab::TxOutProof, "TxOutProof".to_string()),
                 (Tab::Charts, "Charts".to_string()),
                 (Tab::Peers, format!("Peers ({})", connected)),
             ] {
@@ -1079,12 +1286,517 @@ impl App {
         ui.add_space(6.0);
         match self.tab {
             Tab::Header => {
-                egui::ScrollArea::both()
+                let scroll = match self.screenshot_scroll {
+                    Some(px) => egui::ScrollArea::vertical().vertical_scroll_offset(px),
+                    None => egui::ScrollArea::vertical(),
+                };
+                scroll
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.header_tab(ui, s));
             }
+            Tab::TxOutProof => {
+                let scroll = match self.screenshot_scroll {
+                    Some(px) => egui::ScrollArea::vertical().vertical_scroll_offset(px),
+                    None => egui::ScrollArea::vertical(),
+                };
+                scroll
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.txproof_tab(ui, s));
+            }
             Tab::Charts => self.charts_tab(ui, s),
             Tab::Peers => self.peers_tab(ui),
+        }
+    }
+
+    fn run_txproof(&mut self) {
+        let parsed = bithead::txoutproof::decode_hex(&self.txproof_input)
+            .and_then(|raw| bithead::txoutproof::parse_input(&raw).map(|input| (raw, input)));
+        match parsed {
+            Ok((raw, input)) => {
+                let (header, proof) = match input {
+                    bithead::txoutproof::ProofInput::TxOutProof(proof) => (None, proof),
+                    bithead::txoutproof::ProofInput::MerkleBlock(mb) => (Some(mb.header), mb.proof),
+                };
+                let extraction = bithead::txoutproof::extract(&proof);
+                let block = extraction.as_ref().ok().and_then(|ex| {
+                    self.chain()
+                        .and_then(|c| bithead::txoutproof::find_by_merkle_root(&lock(c), &ex.root))
+                });
+                self.txproof_view = Some(TxProofView {
+                    raw,
+                    header,
+                    proof,
+                    extraction,
+                    block,
+                });
+                self.txproof_error = None;
+            }
+            Err(e) => {
+                self.txproof_view = None;
+                self.txproof_error = Some(e.to_string());
+            }
+        }
+    }
+
+    /// Fill the input with a proof for this network's genesis block
+    /// (a single coinbase transaction, so its id is the Merkle root).
+    fn fill_genesis_txproof(&mut self) {
+        let hex = self.chain().and_then(|chain| {
+            let c = lock(chain);
+            c.get(0).map(|g| {
+                // u32 transaction count (1), hash count (1), the coinbase
+                // id, then one flag byte with its single bit set.
+                let mut bytes = vec![1u8, 0u8, 0u8, 0u8, 1u8];
+                bytes.extend_from_slice(&g.header.merkle_root.0);
+                bytes.extend([1u8, 1u8]);
+                bytes
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect::<String>()
+            })
+        });
+        if let Some(hex) = hex {
+            self.txproof_input = hex;
+        }
+        self.run_txproof();
+    }
+
+    fn txproof_tab(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
+        ui.label(
+            RichText::new(
+                "A txoutproof (Bitcoin Core: gettxoutproof) proves that some transactions are \
+                 in a block, without sending the whole block. The prover sends the block's \
+                 transaction count, the Merkle hashes needed to rebuild its root, and flag \
+                 bits marking the path down to the matched transactions. Paste a proof as \
+                 hex below (a txoutproof from gettxoutproof, or a full merkleblock with its \
+                 header): it is split into its fields in colour, the partial tree \
+                 is rebuilt node by node, and the result is checked against the current \
+                 chain headers.",
+            )
+            .color(MUTED),
+        );
+        ui.add_space(4.0);
+        // Pasting must work even if the field was never clicked: egui
+        // delivers clipboard text only to the focused widget, so when
+        // nothing has focus we take the paste event ourselves. When a
+        // field has focus, egui pastes into that field as usual.
+        if ui.ctx().memory(|m| m.focused()).is_none() {
+            let pasted = ui.ctx().input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| match e {
+                        egui::Event::Paste(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                    .next_back()
+            });
+            if let Some(text) = pasted {
+                self.txproof_input = text;
+            }
+        }
+        let input_resp = ui.add(
+            egui::TextEdit::multiline(&mut self.txproof_input)
+                .hint_text("Click here and press Ctrl+V to paste a txoutproof hex …")
+                .desired_rows(3)
+                .desired_width(ui.available_width())
+                .font(egui::TextStyle::Monospace),
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Parse and validate").strong().color(INK))
+                        .fill(ACCENT),
+                )
+                .clicked()
+            {
+                self.run_txproof();
+            }
+            if ui.button("Paste").clicked() {
+                // Focus the field; the next Ctrl+V then lands in it.
+                input_resp.request_focus();
+            }
+            if ui.button("Fill genesis example").clicked() {
+                self.fill_genesis_txproof();
+            }
+            if ui.button("Clear").clicked() {
+                self.txproof_input.clear();
+                self.txproof_view = None;
+                self.txproof_error = None;
+            }
+        });
+        if let Some(e) = &self.txproof_error {
+            ui.colored_label(RED, e);
+        }
+        let Some(view) = &self.txproof_view else {
+            ui.label(
+                RichText::new("No proof parsed yet. Use the genesis example to see how it works.")
+                    .color(MUTED),
+            );
+            return;
+        };
+        ui.add_space(6.0);
+        if let Some(hdr) = &view.header {
+            ui.label(RichText::new("Block header (from merkleblock)").strong());
+            let header_hex: String = view.raw[..80]
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect();
+            ui.label(RichText::new(header_hex).monospace().color(MUTED));
+            ui.label(RichText::new(format!("Block hash:  {}", hdr.hash())).monospace());
+            ui.label(
+                RichText::new(format!(
+                    "Merkle root: {} · {} UTC · bits 0x{:08x} · nonce {}",
+                    hdr.merkle_root,
+                    format_time(hdr.time),
+                    hdr.bits,
+                    hdr.nonce
+                ))
+                .color(MUTED),
+            );
+            ui.add_space(4.0);
+        }
+        ui.label(RichText::new("Wire format, split by field").strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Transaction count").strong().color(SKY));
+            ui.label(RichText::new("Hashes").strong().color(AMBER));
+            ui.label(RichText::new("Flag bits").strong().color(VIOLET));
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (range, color) in [
+                (&view.proof.spans.0, SKY),
+                (&view.proof.spans.1, AMBER),
+                (&view.proof.spans.2, VIOLET),
+            ] {
+                let hex: String = view.raw[range.clone()]
+                    .iter()
+                    .map(|b| format!("{:02x}", b))
+                    .collect();
+                ui.label(RichText::new(hex).monospace().color(color));
+            }
+        });
+        ui.add_space(4.0);
+        let bits_total = view.proof.bits.len() * 8;
+        let bits_used = view
+            .extraction
+            .as_ref()
+            .map(|ex| ex.bits_used)
+            .unwrap_or(bits_total);
+        let bit_chars: Vec<char> = (0..bits_used)
+            .map(|i| {
+                if (view.proof.bits[i / 8] >> (i % 8)) & 1 == 1 {
+                    '1'
+                } else {
+                    '0'
+                }
+            })
+            .collect();
+        let bit_string = bit_chars
+            .chunks(8)
+            .map(|c| c.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let field_col_width = ((ui.available_width() - 32.0) / 2.0).max(48.0);
+        egui::Grid::new("txproof_fields")
+            .striped(true)
+            .min_col_width(field_col_width)
+            .max_col_width(field_col_width)
+            .show(ui, |ui| {
+                ui.label(RichText::new("1 · Transaction count").strong().color(SKY));
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(view.proof.tx_count.to_string())
+                            .strong()
+                            .color(SKY),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Total transactions in the block. The full Merkle tree is built \
+                             over this many leaves, even though only a few are proven here.",
+                        )
+                        .color(MUTED),
+                    );
+                });
+                ui.end_row();
+                ui.label(
+                    RichText::new(format!("2 · Hashes ({})", view.proof.hashes.len()))
+                        .strong()
+                        .color(AMBER),
+                );
+                ui.vertical(|ui| {
+                    for (i, h) in view.proof.hashes.iter().enumerate() {
+                        ui.label(
+                            RichText::new(format!("#{}  {}", i, h))
+                                .monospace()
+                                .color(AMBER),
+                        );
+                    }
+                    ui.label(
+                        RichText::new(
+                            "Merkle nodes supplied by the prover. Rebuilding the tree consumes \
+                             them in the order the flag bits demand.",
+                        )
+                        .color(MUTED),
+                    );
+                });
+                ui.end_row();
+                ui.label(RichText::new("3 · Flag bits").strong().color(VIOLET));
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(if bit_string.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            bit_string.clone()
+                        })
+                        .monospace()
+                        .color(VIOLET),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "One bit per visited node, in preorder ({} of {} bits used). \
+                             1 = this subtree contains a matched transaction, expand it; \
+                             0 = no match here, take the next supplied hash instead.",
+                            bits_used, bits_total
+                        ))
+                        .color(MUTED),
+                    );
+                });
+                ui.end_row();
+            });
+        ui.add_space(8.0);
+        match &view.extraction {
+            Err(e) => {
+                ui.label(
+                    RichText::new(format!("Invalid proof: {}", e))
+                        .color(RED)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new(
+                        "The wire fields above were readable, but the partial Merkle tree \
+                         could not be rebuilt from them, so nothing is proven.",
+                    )
+                    .color(MUTED),
+                );
+            }
+            Ok(ex) => {
+                ui.label(RichText::new("Rebuilt partial Merkle tree").strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Matched tx").strong().color(GREEN));
+                    ui.label(RichText::new("Supplied hash").strong().color(AMBER));
+                    ui.label(RichText::new("Internal node").strong().color(SKY));
+                });
+                for node in &ex.nodes {
+                    let (color, kind) = match node.kind {
+                        NodeKind::MatchedTx => (GREEN, "tx"),
+                        NodeKind::SuppliedHash => (AMBER, "hash"),
+                        NodeKind::Internal => (SKY, "node"),
+                    };
+                    let indent = "  ".repeat((ex.tree_height - node.height) as usize);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("{}{}", indent, kind))
+                                .strong()
+                                .color(color),
+                        );
+                        ui.label(RichText::new(node.hash.to_string()).monospace());
+                        ui.label(
+                            RichText::new(format!(
+                                "(height {}, index {}, flag {})",
+                                node.height,
+                                node.index,
+                                if node.flag { 1 } else { 0 }
+                            ))
+                            .color(MUTED),
+                        );
+                    });
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Validation calculation").strong());
+                ui.label(
+                    RichText::new(
+                        "Each internal node is recomputed as sha256d(left || right), children \
+                         first. Hover a short hash to see it in full. The last result is the \
+                         Merkle root that the verdict below compares with the header.",
+                    )
+                    .color(MUTED),
+                );
+                if ex.steps.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No internal nodes: a single-transaction block, so the supplied \
+                             hash is itself the Merkle root.",
+                        )
+                        .color(MUTED),
+                    );
+                }
+                for (i, step) in ex.steps.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{}. node (height {}, index {}):",
+                                i + 1,
+                                step.height,
+                                step.index
+                            ))
+                            .strong()
+                            .color(SKY),
+                        );
+                        ui.label(RichText::new("sha256d(").color(MUTED));
+                        ui.label(
+                            RichText::new(short_hash(&step.left))
+                                .monospace()
+                                .color(AMBER),
+                        )
+                        .on_hover_text(step.left.to_string());
+                        ui.label(RichText::new("||").color(MUTED));
+                        ui.label(
+                            RichText::new(short_hash(&step.right))
+                                .monospace()
+                                .color(AMBER),
+                        )
+                        .on_hover_text(step.right.to_string());
+                        ui.label(RichText::new(") =").color(MUTED));
+                        ui.label(
+                            RichText::new(short_hash(&step.result))
+                                .monospace()
+                                .strong()
+                                .color(SKY),
+                        )
+                        .on_hover_text(step.result.to_string());
+                    });
+                    if step.right_duplicated {
+                        ui.label(
+                            RichText::new(
+                                "right child missing (odd transaction count): left hash duplicated",
+                            )
+                            .color(MUTED),
+                        );
+                    }
+                }
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Computed root:").strong().color(SKY));
+                    ui.label(RichText::new(short_hash(&ex.root)).monospace().color(SKY))
+                        .on_hover_text(ex.root.to_string());
+                });
+                if let Some(hdr) = &view.header {
+                    let equal = ex.root == hdr.merkle_root;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Header root (merkleblock):").color(MUTED));
+                        ui.label(
+                            RichText::new(short_hash(&hdr.merkle_root))
+                                .monospace()
+                                .color(MUTED),
+                        )
+                        .on_hover_text(hdr.merkle_root.to_string());
+                        ui.label(
+                            RichText::new(if equal { "equal" } else { "different" })
+                                .strong()
+                                .color(if equal { GREEN } else { RED }),
+                        );
+                    });
+                }
+                if let Some(b) = &view.block {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!("Chain block at height {} root:", b.height))
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            RichText::new(short_hash(&b.header.merkle_root))
+                                .monospace()
+                                .color(MUTED),
+                        )
+                        .on_hover_text(b.header.merkle_root.to_string());
+                        ui.label(RichText::new("equal").strong().color(GREEN));
+                    });
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Transactions proven included ({})",
+                        ex.matched.len()
+                    ))
+                    .strong()
+                    .color(GREEN),
+                );
+                if ex.matched.is_empty() {
+                    ui.label(
+                        RichText::new("None. The flags matched no transaction in this proof.")
+                            .color(MUTED),
+                    );
+                }
+                for txid in &ex.matched {
+                    ui.label(RichText::new(txid.to_string()).monospace().color(GREEN));
+                }
+                ui.add_space(6.0);
+                let header_mismatch = view
+                    .header
+                    .as_ref()
+                    .is_some_and(|h| h.merkle_root != ex.root);
+                match &view.block {
+                    _ if header_mismatch => {
+                        ui.label(
+                            RichText::new("NOT valid: proof does not match its header")
+                                .strong()
+                                .color(RED),
+                        );
+                        ui.label(format!(
+                            "The recomputed root {} does not equal the Merkle root {} of the \
+                             header included in this merkleblock.",
+                            ex.root,
+                            view.header.as_ref().unwrap().merkle_root
+                        ));
+                    }
+                    Some(b) => {
+                        ui.label(
+                            RichText::new("VALID on the current chain")
+                                .strong()
+                                .color(GREEN),
+                        );
+                        ui.label(format!(
+                            "The recomputed Merkle root {} equals the header Merkle root of \
+                             block {} at height {} ({} confirmation(s), {} UTC). The matched \
+                             transactions above are therefore included in that block, on the \
+                             {} chain you are synced to.",
+                            ex.root,
+                            b.hash,
+                            b.height,
+                            s.tip.height - b.height + 1,
+                            format_time(b.header.time),
+                            self.network.name()
+                        ));
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("NOT valid on the current chain")
+                                .strong()
+                                .color(RED),
+                        );
+                        ui.label(format!(
+                            "The tree rebuilt fine, giving Merkle root {}, but no header in \
+                             the current {} chain has that root. The proof is for another \
+                             network, or for a block this chain has not synced yet.",
+                            ex.root,
+                            self.network.name()
+                        ));
+                    }
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Hashes used {}/{} · flag bits used {}/{} · tree height {} over {} \
+                         transaction(s) · recomputed root {}",
+                        ex.hashes_used,
+                        view.proof.hashes.len(),
+                        ex.bits_used,
+                        bits_total,
+                        ex.tree_height,
+                        view.proof.tx_count,
+                        ex.root
+                    ))
+                    .color(MUTED),
+                );
+            }
         }
     }
 
@@ -1108,12 +1820,17 @@ impl App {
             ui.label("No nodes yet. Peers appear here as soon as sync connects to them.");
             return;
         }
-        egui::ScrollArea::both()
+        egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                // Nine columns share the full page width (cell margins
+                // included) and never exceed it, whatever the window size.
+                let col_width = ((ui.available_width() - 9.0 * 12.0 - 16.0) / 9.0).max(48.0);
                 egui::Grid::new("peers_grid")
                     .striped(true)
                     .num_columns(9)
+                    .min_col_width(col_width)
+                    .max_col_width(col_width)
                     .spacing([12.0, 4.0])
                     .show(ui, |ui| {
                         for h in [
@@ -1140,7 +1857,7 @@ impl App {
                                 PeerState::Disconnected => MUTED,
                                 PeerState::Fork => RED,
                             };
-                            chip(ui, p.state.label(), color, 0.0);
+                            ui.label(RichText::new(p.state.label()).color(color));
                             let client = if p.user_agent.is_empty() {
                                 "—".to_string()
                             } else {
@@ -1238,201 +1955,203 @@ impl App {
             "Left-drag to pan · right-drag a rectangle to zoom into that area on the x-axis · the y-axis scales automatically to what is visible · double-click or Reset zoom to return · click the difficulty chart to open that block. Height charts share their x-axis."
         });
         let area_zoom = self.area_zoom;
+        // Charts fill the available space: full width, and a height that
+        // grows with the window (about half the tab height per chart).
+        // Reserve room for the vertical scrollbar inside the scroll area.
+        let chart_width = (ui.available_width() - 18.0).max(200.0);
+        let chart_height = (ui.available_height() * 0.5).clamp(200.0, 560.0);
         let mut open_height: Option<u32> = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Difficulty");
-                    ui.checkbox(&mut self.chart_log, "log₁₀");
-                    ui.label("Click a point to open that block.");
-                });
-                let log = self.chart_log;
-                let difficulty: Vec<[f64; 2]> = stats
-                    .difficulty
-                    .iter()
-                    .map(|p| [p[0], if log { p[1].log10() } else { p[1] }])
-                    .collect();
-                let selected = s.selected.as_ref().map(|i| i.height as f64);
-                let resp = chart_plot("difficulty", area_zoom, reset)
-                    .link_axis(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .link_cursor(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .x_axis_label("height")
-                    .label_formatter(move |pos| {
-                        let (x, y) = hover_xy(pos);
-                        let d = if log { 10f64.powf(y) } else { y };
-                        Some(format!("height {:.0}\ndifficulty {}", x, fmt_difficulty(d)))
-                    })
-                    .show(ui, |plot| {
-                        year_lines(plot, &stats);
-                        fit_y_to_visible(plot, &[&difficulty], &[]);
-                        plot.line(
-                            Line::new("difficulty", PlotPoints::from(difficulty))
-                                .color(ACCENT)
-                                .width(2.0),
+        let charts_scroll = match self.screenshot_scroll {
+            Some(px) => egui::ScrollArea::vertical().vertical_scroll_offset(px),
+            None => egui::ScrollArea::vertical(),
+        };
+        charts_scroll.auto_shrink([false, false]).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Difficulty");
+                ui.checkbox(&mut self.chart_log, "log₁₀");
+                ui.label("Click a point to open that block.");
+            });
+            let log = self.chart_log;
+            let difficulty: Vec<[f64; 2]> = stats
+                .difficulty
+                .iter()
+                .map(|p| [p[0], if log { p[1].log10() } else { p[1] }])
+                .collect();
+            let selected = s.selected.as_ref().map(|i| i.height as f64);
+            let resp = chart_plot("difficulty", area_zoom, reset, chart_width, chart_height)
+                .link_axis(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .link_cursor(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .x_axis_label("height")
+                .label_formatter(move |pos| {
+                    let (x, y) = hover_xy(pos);
+                    let d = if log { 10f64.powf(y) } else { y };
+                    Some(format!("height {:.0}\ndifficulty {}", x, fmt_difficulty(d)))
+                })
+                .show(ui, |plot| {
+                    year_lines(plot, &stats);
+                    fit_y_to_visible(plot, &[&difficulty], &[]);
+                    plot.line(
+                        Line::new("difficulty", PlotPoints::from(difficulty))
+                            .color(ACCENT)
+                            .width(2.0),
+                    );
+                    if let Some(x) = selected {
+                        plot.vline(
+                            egui_plot::VLine::new("selected", x)
+                                .color(Color32::from_rgb(220, 120, 0)),
                         );
-                        if let Some(x) = selected {
-                            plot.vline(
-                                egui_plot::VLine::new("selected", x)
-                                    .color(Color32::from_rgb(220, 120, 0)),
-                            );
-                        }
-                        if plot.response().clicked() {
-                            plot.pointer_coordinate()
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(p) = resp.inner {
-                    open_height = Some(p.x.round().clamp(0.0, s.tip.height as f64) as u32);
-                }
-
-                ui.label("Average block interval (seconds, 144-block window)");
-                chart_plot("interval", area_zoom, reset)
-                    .link_axis(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .link_cursor(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .x_axis_label("height")
-                    .label_formatter(|pos| {
-                        let (x, y) = hover_xy(pos);
-                        Some(format!("height {:.0}\n{:.0} s per block", x, y))
-                    })
-                    .show(ui, |plot| {
-                        year_lines(plot, &stats);
-                        fit_y_to_visible(plot, &[&stats.interval], &[TARGET_BLOCK_SECS]);
-                        plot.line(
-                            Line::new("interval", PlotPoints::from(stats.interval.clone()))
-                                .color(SKY),
-                        );
-                        plot.hline(
-                            egui_plot::HLine::new("target", TARGET_BLOCK_SECS)
-                                .color(Color32::from_rgb(120, 120, 120)),
-                        );
-                    });
-
-                ui.horizontal(|ui| {
-                    ui.label("Estimated network hashrate, by window");
-                    for (_, name, color) in HASHRATE_WINDOWS {
-                        ui.label(RichText::new("■").color(color));
-                        ui.label(name);
+                    }
+                    if plot.response().clicked() {
+                        plot.pointer_coordinate()
+                    } else {
+                        None
                     }
                 });
-                chart_plot("hashrate", area_zoom, reset)
-                    .link_axis(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .link_cursor(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .x_axis_label("height")
-                    .label_formatter(|pos| {
-                        let (x, y) = hover_xy(pos);
-                        Some(format!(
-                            "height {:.0}\nhashrate {}",
-                            x,
-                            fmt_hashrate(10f64.powf(y))
-                        ))
-                    })
-                    .show(ui, |plot| {
-                        year_lines(plot, &stats);
-                        let series: Vec<&[[f64; 2]]> =
-                            stats.hashrate.iter().map(|s| s.as_slice()).collect();
-                        fit_y_to_visible(plot, &series, &[]);
-                        for (points, (_, name, color)) in
-                            stats.hashrate.iter().zip(HASHRATE_WINDOWS)
-                        {
-                            plot.line(
-                                Line::new(name, PlotPoints::from(points.clone())).color(color),
-                            );
-                        }
-                    });
+            if let Some(p) = resp.inner {
+                open_height = Some(p.x.round().clamp(0.0, s.tip.height as f64) as u32);
+            }
 
-                ui.label("Difficulty change at each retarget (%)");
-                chart_plot("retarget", area_zoom, reset)
-                    .link_axis(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .link_cursor(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .x_axis_label("height")
-                    .label_formatter(|pos| {
-                        let (x, y) = hover_xy(pos);
-                        Some(format!("height {:.0}\ndifficulty {:+.2} %", x, y))
-                    })
-                    .show(ui, |plot| {
-                        year_lines(plot, &stats);
-                        fit_y_to_visible(plot, &[&stats.retarget], &[0.0]);
-                        plot.hline(
-                            egui_plot::HLine::new("no change", 0.0)
-                                .color(Color32::from_rgb(120, 120, 120)),
-                        );
-                        plot.line(
-                            Line::new("retarget", PlotPoints::from(stats.retarget.clone()))
-                                .color(Color32::from_rgb(45, 200, 190))
-                                .style(egui_plot::LineStyle::Dotted { spacing: 4.0 }),
-                        );
-                    });
+            ui.label("Average block interval (seconds, 144-block window)");
+            chart_plot("interval", area_zoom, reset, chart_width, chart_height)
+                .link_axis(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .link_cursor(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .x_axis_label("height")
+                .label_formatter(|pos| {
+                    let (x, y) = hover_xy(pos);
+                    Some(format!("height {:.0}\n{:.0} s per block", x, y))
+                })
+                .show(ui, |plot| {
+                    year_lines(plot, &stats);
+                    fit_y_to_visible(plot, &[&stats.interval], &[TARGET_BLOCK_SECS]);
+                    plot.line(
+                        Line::new("interval", PlotPoints::from(stats.interval.clone())).color(SKY),
+                    );
+                    plot.hline(
+                        egui_plot::HLine::new("target", TARGET_BLOCK_SECS)
+                            .color(Color32::from_rgb(120, 120, 120)),
+                    );
+                });
 
-                ui.label("Cumulative chainwork (log₂ of total work)");
-                chart_plot("work", area_zoom, reset)
-                    .link_axis(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .link_cursor(
-                        egui::Id::unique("height-charts"),
-                        egui::Vec2b::new(true, false),
-                    )
-                    .x_axis_label("height")
-                    .label_formatter(|pos| {
-                        let (x, y) = hover_xy(pos);
-                        Some(format!("height {:.0}\nlog₂ work {:.2}", x, y))
-                    })
-                    .show(ui, |plot| {
-                        year_lines(plot, &stats);
-                        fit_y_to_visible(plot, &[&stats.cumulative_work], &[]);
-                        plot.line(
-                            Line::new(
-                                "cumulative work",
-                                PlotPoints::from(stats.cumulative_work.clone()),
-                            )
-                            .color(GREEN),
-                        );
-                    });
-
-                ui.label("Blocks per UTC day");
-                chart_plot("per_day", area_zoom, reset)
-                    .x_axis_label("day")
-                    .label_formatter(|pos| {
-                        let (x, y) = hover_xy(pos);
-                        let date = format_time((x as u32).saturating_mul(86_400));
-                        Some(format!("{}\n{:.0} blocks", &date[..10], y))
-                    })
-                    .show(ui, |plot| {
-                        year_lines_by_day(plot, &stats);
-                        fit_y_to_visible(plot, &[&stats.per_day], &[]);
-                        plot.line(
-                            Line::new("blocks per day", PlotPoints::from(stats.per_day.clone()))
-                                .color(AMBER),
-                        );
-                    });
+            ui.horizontal(|ui| {
+                ui.label("Estimated network hashrate, by window");
+                for (_, name, color) in HASHRATE_WINDOWS {
+                    ui.label(RichText::new("■").color(color));
+                    ui.label(name);
+                }
             });
+            chart_plot("hashrate", area_zoom, reset, chart_width, chart_height)
+                .link_axis(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .link_cursor(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .x_axis_label("height")
+                .label_formatter(|pos| {
+                    let (x, y) = hover_xy(pos);
+                    Some(format!(
+                        "height {:.0}\nhashrate {}",
+                        x,
+                        fmt_hashrate(10f64.powf(y))
+                    ))
+                })
+                .show(ui, |plot| {
+                    year_lines(plot, &stats);
+                    let series: Vec<&[[f64; 2]]> =
+                        stats.hashrate.iter().map(|s| s.as_slice()).collect();
+                    fit_y_to_visible(plot, &series, &[]);
+                    for (points, (_, name, color)) in stats.hashrate.iter().zip(HASHRATE_WINDOWS) {
+                        plot.line(Line::new(name, PlotPoints::from(points.clone())).color(color));
+                    }
+                });
+
+            ui.label("Difficulty change at each retarget (%)");
+            chart_plot("retarget", area_zoom, reset, chart_width, chart_height)
+                .link_axis(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .link_cursor(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .x_axis_label("height")
+                .label_formatter(|pos| {
+                    let (x, y) = hover_xy(pos);
+                    Some(format!("height {:.0}\ndifficulty {:+.2} %", x, y))
+                })
+                .show(ui, |plot| {
+                    year_lines(plot, &stats);
+                    fit_y_to_visible(plot, &[&stats.retarget], &[0.0]);
+                    plot.hline(
+                        egui_plot::HLine::new("no change", 0.0)
+                            .color(Color32::from_rgb(120, 120, 120)),
+                    );
+                    plot.line(
+                        Line::new("retarget", PlotPoints::from(stats.retarget.clone()))
+                            .color(Color32::from_rgb(45, 200, 190))
+                            .style(egui_plot::LineStyle::Dotted { spacing: 4.0 }),
+                    );
+                });
+
+            ui.label("Cumulative chainwork (log₂ of total work)");
+            chart_plot("work", area_zoom, reset, chart_width, chart_height)
+                .link_axis(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .link_cursor(
+                    egui::Id::unique("height-charts"),
+                    egui::Vec2b::new(true, false),
+                )
+                .x_axis_label("height")
+                .label_formatter(|pos| {
+                    let (x, y) = hover_xy(pos);
+                    Some(format!("height {:.0}\nlog₂ work {:.2}", x, y))
+                })
+                .show(ui, |plot| {
+                    year_lines(plot, &stats);
+                    fit_y_to_visible(plot, &[&stats.cumulative_work], &[]);
+                    plot.line(
+                        Line::new(
+                            "cumulative work",
+                            PlotPoints::from(stats.cumulative_work.clone()),
+                        )
+                        .color(GREEN),
+                    );
+                });
+
+            ui.label("Blocks per UTC day");
+            chart_plot("per_day", area_zoom, reset, chart_width, chart_height)
+                .x_axis_label("day")
+                .label_formatter(|pos| {
+                    let (x, y) = hover_xy(pos);
+                    let date = format_time((x as u32).saturating_mul(86_400));
+                    Some(format!("{}\n{:.0} blocks", &date[..10], y))
+                })
+                .show(ui, |plot| {
+                    year_lines_by_day(plot, &stats);
+                    fit_y_to_visible(plot, &[&stats.per_day], &[]);
+                    plot.line(
+                        Line::new("blocks per day", PlotPoints::from(stats.per_day.clone()))
+                            .color(AMBER),
+                    );
+                });
+        });
         if let Some(h) = open_height {
             self.select(h);
             self.tab = Tab::Header;
@@ -1442,15 +2161,20 @@ impl App {
     fn details(&mut self, ui: &mut egui::Ui, info: &HeaderInfo, s: &Snapshot) {
         let h = &info.header;
         let mut goto = None;
+        // Both columns share the full page width (cell margins included)
+        // and wrap instead of overflowing, whatever the window size.
+        let col_width = ((ui.available_width() - 48.0) / 2.0).max(48.0);
         egui::Grid::new("details")
             .num_columns(2)
+            .min_col_width(col_width)
+            .max_col_width(col_width)
             .striped(true)
             .spacing([16.0, 4.0])
             .show(ui, |ui| {
                 let mono = |t: String| RichText::new(t).monospace();
 
                 ui.label("Hash");
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(mono(info.hash.to_string()));
                     if ui.small_button("Copy").clicked() {
                         ui.ctx().copy_text(info.hash.to_string());
@@ -1544,7 +2268,7 @@ impl App {
 
                 ui.label("Raw header");
                 let raw: String = h.serialize().iter().map(|b| format!("{:02x}", b)).collect();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(mono(format!("{}…", &raw[..48])).weak())
                         .on_hover_text(&raw);
                     if ui
@@ -1561,6 +2285,73 @@ impl App {
             self.select(g);
         }
     }
+}
+
+/// First 8 and last 4 hex characters of a hash, for compact display.
+fn short_hash(h: &Hash256) -> String {
+    let s = h.to_string();
+    format!("{}…{}", &s[..8], &s[s.len() - 4..])
+}
+
+/// Write a PNG (RGBA8) with stored, uncompressed DEFLATE blocks.
+fn write_png(path: &str, image: &egui::ColorImage) -> Result<(), String> {
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_data = Vec::with_capacity(4 + data.len());
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity(image.height() * (1 + image.width() * 4));
+    for y in 0..image.height() {
+        raw.push(0); // filter: none
+        for x in 0..image.width() {
+            raw.extend_from_slice(&image[(x, y)].to_array());
+        }
+    }
+    // zlib stream of stored blocks, with Adler-32 trailer.
+    let mut zlib: Vec<u8> = vec![0x78, 0x01];
+    let mut blocks = raw.chunks(65_535).peekable();
+    if blocks.peek().is_none() {
+        zlib.extend([1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(block) = blocks.next() {
+        let last = blocks.peek().is_none();
+        let len = block.len() as u16;
+        zlib.push(u8::from(last));
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in &raw {
+        a = (a + byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&(image.width() as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(image.height() as u32).to_be_bytes());
+    ihdr.extend([8, 6, 0, 0, 0]); // 8-bit RGBA, no interlace
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png).map_err(|e| e.to_string())
 }
 
 fn u256_hex(v: U256) -> String {
@@ -1580,6 +2371,20 @@ fn fmt_difficulty(d: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_writer_signature_and_ihdr() {
+        let image = egui::ColorImage::new([3, 2], vec![egui::Color32::from_rgb(10, 20, 30); 6]);
+        let path =
+            std::env::temp_dir().join(format!("bithead-test-png-{}.png", std::process::id()));
+        write_png(path.to_str().unwrap(), &image).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&bytes[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 2);
+    }
 
     #[test]
     fn days_from_civil_matches_known_dates() {

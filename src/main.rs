@@ -16,11 +16,12 @@ USAGE:
 
 OPTIONS:
     -n, --network <NET>      mainnet | testnet3 (alias: testnet) | testnet4 | signet  [default: mainnet]
-    -d, --datadir <DIR>      Directory for header storage                          [default: ./data]
+    -d, --datadir <DIR>      Directory for header storage                          [default: ~/.bithead]
     -c, --connect <HOST[:PORT]>
                              Only connect to this peer (repeatable). Disables DNS seeding.
     -x, --exit-on-sync       Exit once synced instead of following new blocks
-    --peers <N>              Peers connected in parallel                      [default: 8]
+    --peers <N>, --max-peers <N>
+                             Max peers connected in parallel (default 8 is not a ceiling) [default: 8]
     --threads <N>            Worker threads for check and hashing             [default: cores]
     --notify <MODE>          Announce new blocks: off | sound | speech | both  [default: both]
     --lang <CODE>            Language for the spoken announcement: en, it, es, fr, de, pt,
@@ -44,7 +45,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         network: Network::Mainnet,
-        datadir: PathBuf::from("data"),
+        datadir: bithead::default_datadir(),
         connect: Vec::new(),
         exit_on_sync: false,
         notify: Notify::Both,
@@ -69,7 +70,7 @@ fn parse_args() -> Result<Args, String> {
             "-d" | "--datadir" => args.datadir = PathBuf::from(value()?),
             "-c" | "--connect" => args.connect.push(value()?),
             "-x" | "--exit-on-sync" => args.exit_on_sync = true,
-            "--peers" => {
+            "--peers" | "--max-peers" => {
                 args.peers = value()?
                     .parse()
                     .map_err(|_| "--peers requires a positive number".to_string())?;

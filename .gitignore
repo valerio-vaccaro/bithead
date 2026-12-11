@@ -24,3 +24,7 @@
 !/.github/dependabot.yml
 !/.github/workflows/
 !/.github/workflows/**
+
+# Documentation site (GitHub Pages)
+!/docs/
+!/docs/**

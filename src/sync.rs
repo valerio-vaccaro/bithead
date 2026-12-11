@@ -157,7 +157,8 @@ impl PeerInfo {
     }
 }
 
-const MAX_TRACKED_PEERS: usize = 128;
+/// Tracked-peer list cap; above the simultaneous-peer cap in `node`.
+const MAX_TRACKED_PEERS: usize = 512;
 
 /// Live sync state, readable from other threads.
 #[derive(Clone, Debug, Default)]
@@ -180,7 +181,8 @@ pub struct SyncOptions {
     pub status: Arc<Mutex<SyncStatus>>,
     /// Announces blocks that extend the tip once synced (silent by default).
     pub announce: Announcer,
-    /// Peers connected in parallel (`0` = `node::DEFAULT_PEERS`).
+    /// Maximum peers connected in parallel (`0` = `node::DEFAULT_PEERS`;
+    /// the default is not a ceiling, any value up to `node::MAX_PEERS` works).
     pub peers: usize,
     /// Peers marked as following a fork; never used again in this run.
     pub ignored_peers: Arc<Mutex<std::collections::HashSet<SocketAddr>>>,

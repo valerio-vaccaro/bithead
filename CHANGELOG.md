@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-11
+
+### Added
+
+- GUI TxOutProof tab (before Charts): decomposes a `txoutproof` hex input
+  by field in different colours, rebuilds its partial Merkle tree, lists
+  the proven transactions, and validates the recomputed Merkle root
+  against the current chain. Full `merkleblock` inputs (header + proof)
+  are accepted too, with the header checked against the proof.
+
+### Changed
+
+- Default data directory is now `~/.bithead` (a `.bithead` folder in the
+  home directory) instead of `./data`, unless `-d`/`--datadir` is given.
+  The GUI follows the same default and also accepts `-d`/`--datadir`.
+- The maximum number of simultaneous peers is now settable above the
+  default of 8 (`--max-peers`, alias of `--peers`, in the CLI and a
+  "Max peers" field in the GUI), up to a 256-peer safety cap instead of
+  the previous silent 64-peer clamp. The GUI window now shows "BitHead".
+- Removed the GUI "Connect to" field (the GUI now always uses the DNS
+  seeds) and replaced the announcement mode dropdown with separate Sound
+  and Speech checkboxes.
+- Tab contents now stretch over all available space: chart size follows
+  the window, and the Header, Peers and TxOutProof tables span the full
+  width. The TxOutProof field also accepts paste (Ctrl+V) without first
+  clicking into it, via a Paste button and paste-event handling.
+
 ### Security
 
 - Upgraded the GUI stack (eframe 0.33 to 0.38, egui_plot 0.34 to 0.39) to
@@ -41,5 +68,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Headers stored as raw 80-byte records in `<datadir>/<network>/headers.dat`,
   fully re-validated on startup; a corrupt tail is discarded.
 
-[Unreleased]: https://github.com/valerio-vaccaro/bithead/compare/0.0.1...HEAD
+[Unreleased]: https://github.com/valerio-vaccaro/bithead/compare/0.0.2...HEAD
+[0.0.2]: https://github.com/valerio-vaccaro/bithead/compare/0.0.1...0.0.2
 [0.0.1]: https://github.com/valerio-vaccaro/bithead/releases/tag/0.0.1

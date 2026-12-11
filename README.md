@@ -44,8 +44,9 @@ cargo run --release --bin bithead-gui
 A desktop app (egui) to sync and explore headers:
 
 - sync starts automatically once the header store has loaded; choose a
-  network, data dir and (optionally) peers, then **Stop/Start sync** with a
-  live progress bar, peer info and log
+  network, data dir, max peers (default `8`, settable higher), and Sound /
+  Speech announcements (two checkboxes), then **Stop/Start sync** with a
+  live progress bar, peer info and log. Connections use the DNS seeds.
 - **Header** tab: look up a block by height or hash (or `tip`) and see its hash,
   confirmations, prev/next links, merkle root, time, version and BIP9 bits, nBits,
   target, difficulty, nonce, cumulative chain work and raw 80-byte header
@@ -57,6 +58,11 @@ A desktop app (egui) to sync and explore headers:
   is marked **not correct (fork)** in red and ignored for the rest of the run,
   but only when at least 2 other connected nodes support our chain at our tip;
   its slot is then given to another node
+- **TxOutProof** tab (before Charts): paste a `txoutproof` hex (for example
+  from Bitcoin Core `gettxoutproof`) to see it split by field in different
+  colours (transaction count, hashes, flag bits), the partial Merkle tree
+  rebuilt node by node, the transactions it proves included, and a verdict
+  from checking the recomputed Merkle root against the current chain
 - **Charts** tab: difficulty (linear or log scale; click a point to open that
   block), block interval, hashrate, retarget change, cumulative work and
   blocks per day, with a grey vertical line at 1 January of each year and the
@@ -77,10 +83,10 @@ GUI dependencies: `cargo build --release --no-default-features`.
 | Option | Description |
 |---|---|
 | `-n, --network` | `mainnet`, `testnet3` (`testnet`), `testnet4`, `signet` (default `mainnet`) |
-| `-d, --datadir` | storage directory (default `./data`) |
+| `-d, --datadir` | storage directory (default `~/.bithead`) |
 | `-c, --connect` | `HOST[:PORT]`, repeatable; disables DNS seeding |
 | `-x, --exit-on-sync` | exit once the peer has no more headers |
-| `--peers <N>` | peers connected in parallel (default `8`; with `-c`, at most one per given host) |
+| `--peers <N>`, `--max-peers <N>` | max peers connected in parallel (default `8`, not a ceiling; with `-c`, at most one per given host) |
 | `--threads <N>` | worker threads for the startup check and batch hashing (default: CPU cores) |
 
 Sync holds `--peers` nodes open at once. They race on the same tip, so the

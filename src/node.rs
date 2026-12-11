@@ -10,8 +10,22 @@ use std::thread;
 use std::time::Duration;
 
 /// Peers held open in parallel when `SyncOptions::peers` is `0`.
+/// This is only the default: the maximum number of simultaneous peers is
+/// settable above it (see `SyncOptions::peers` / `--max-peers`), up to the
+/// hard safety cap `MAX_PEERS`.
 pub const DEFAULT_PEERS: usize = 8;
-const MAX_PEERS: usize = 64;
+/// Hard safety cap on simultaneous peers, whatever limit is requested.
+pub const MAX_PEERS: usize = 256;
+
+/// Effective simultaneous-peer limit for a requested value:
+/// `0` means `DEFAULT_PEERS`, anything else is clamped to `1..=MAX_PEERS`.
+pub fn effective_peers(requested: usize) -> usize {
+    if requested == 0 {
+        DEFAULT_PEERS
+    } else {
+        requested.clamp(1, MAX_PEERS)
+    }
+}
 
 /// Supplies peer addresses, from manual `connect` entries or DNS seeds.
 struct AddrSource {
@@ -166,12 +180,13 @@ pub fn run(
 ) -> Result<(), ChainError> {
     let params = lock(chain).params().clone();
     let manual = !connect.is_empty();
-    let requested = if opts.peers == 0 {
-        DEFAULT_PEERS
-    } else {
-        opts.peers
+    let requested = effective_peers(opts.peers);
+    if opts.peers > MAX_PEERS {
+        log(&format!(
+            "requested {} peers, capped at the {} peer safety limit",
+            opts.peers, MAX_PEERS
+        ));
     }
-    .clamp(1, MAX_PEERS);
     let peers = if manual {
         requested.min(connect.len())
     } else {
@@ -310,6 +325,16 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[test]
+    fn effective_peers_default_is_not_the_maximum() {
+        assert_eq!(effective_peers(0), DEFAULT_PEERS);
+        assert_eq!(DEFAULT_PEERS, 8);
+        assert_eq!(effective_peers(1), 1);
+        assert_eq!(effective_peers(32), 32);
+        assert_eq!(effective_peers(MAX_PEERS), MAX_PEERS);
+        assert_eq!(effective_peers(MAX_PEERS + 1), MAX_PEERS);
     }
 
     #[test]
