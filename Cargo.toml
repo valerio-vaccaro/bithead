@@ -1,6 +1,6 @@
 [package]
 name = "bithead"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 rust-version = "1.85"
 description = "Bitcoin block-header sync over the P2P protocol, with a CLI and a desktop GUI"

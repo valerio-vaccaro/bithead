@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3] - 2026-12-22
+
+### Added
+
+- Windows x86_64 release binaries (`.zip`), with the C runtime linked
+  statically; CI also tests on Windows
+
+### Changed
+
+- Linux release binaries are built on Debian 13 (glibc 2.41), and the release
+  fails if they need a newer glibc
+- The GUI no longer opens a console window on Windows in release builds
+
 ## [0.0.2] - 2026-12-11
 
 ### Added
@@ -68,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Headers stored as raw 80-byte records in `<datadir>/<network>/headers.dat`,
   fully re-validated on startup; a corrupt tail is discarded.
 
-[Unreleased]: https://github.com/valerio-vaccaro/bithead/compare/0.0.2...HEAD
+[Unreleased]: https://github.com/valerio-vaccaro/bithead/compare/0.0.3...HEAD
+[0.0.3]: https://github.com/valerio-vaccaro/bithead/compare/0.0.2...0.0.3
 [0.0.2]: https://github.com/valerio-vaccaro/bithead/compare/0.0.1...0.0.2
 [0.0.1]: https://github.com/valerio-vaccaro/bithead/releases/tag/0.0.1

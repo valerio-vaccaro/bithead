@@ -16,7 +16,8 @@ cargo install bithead --no-default-features # CLI only, no GUI dependencies
 
 The GUI needs the usual X11/Wayland development libraries on Linux (for
 example `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev` on Debian/Ubuntu).
-Release tarballs with prebuilt binaries are attached to each GitHub release.
+Prebuilt binaries for Linux x86_64 (built on Debian 13, glibc 2.41), macOS and
+Windows x86_64 are attached to each GitHub release.
 
 From source:
 

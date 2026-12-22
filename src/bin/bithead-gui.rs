@@ -1,5 +1,7 @@
 //! Desktop GUI: sync headers and explore the stored chain.
 #![forbid(unsafe_code)]
+// Do not open a console window next to the GUI in Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use bithead::announce::{self, Announcer, LANGUAGES, Language, Notify};
 use bithead::chain::{ChainError, HeaderChain, HeaderInfo};

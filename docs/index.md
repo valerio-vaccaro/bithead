@@ -14,19 +14,20 @@ The core library and CLI depend only on `sha2`; the optional GUI uses
 
 ## Install
 
-### Prebuilt release tarballs
+### Prebuilt release binaries
 
 Every [GitHub release](https://github.com/valerio-vaccaro/bithead/releases)
-attaches tarballs for Linux x86_64 and macOS (Apple Silicon and Intel), each
+attaches archives for Linux x86_64 (built on Debian 13, glibc 2.41), macOS and
+Windows x86_64 (a `.zip`), each
 containing the `bithead` and `bithead-gui` binaries plus the README,
-changelog and license. Download the tarball for your platform, verify its
+changelog and license. Download the archive for your platform, verify its
 checksum, extract it, and put the two binaries somewhere on your `PATH`:
 
 ```sh
-tar -xzf bithead-0.0.2-linux-x86_64.tar.gz
-sha256sum -c bithead-0.0.2-linux-x86_64.tar.gz.sha256
+tar -xzf bithead-0.0.3-linux-x86_64.tar.gz
+sha256sum -c bithead-0.0.3-linux-x86_64.tar.gz.sha256
 mkdir -p ~/.local/bin
-cp bithead-0.0.2-linux-x86_64/bithead bithead-0.0.2-linux-x86_64/bithead-gui ~/.local/bin/
+cp bithead-0.0.3-linux-x86_64/bithead bithead-0.0.3-linux-x86_64/bithead-gui ~/.local/bin/
 ```
 
 ### From crates.io

@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build, e.g. 0.0.2"
+        description: "Existing tag to build, e.g. 0.0.3"
         required: true
 
 permissions:
@@ -17,22 +17,41 @@ env:
 
 jobs:
   build:
-    name: Build (${{ matrix.os }})
+    name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    # Linux builds run inside Debian 13, so the glibc the binaries need does
+    # not change when GitHub moves ubuntu-latest to a newer release.
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - name: Debian 13
+            os: ubuntu-latest
+            container: debian:13
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
+            # Link the C runtime statically: no Visual C++ redistributable needed.
+            rustflags: -C target-feature=+crt-static
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.tag || github.ref }}
-
-      - name: Install Linux GUI dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -48,26 +67,48 @@ jobs:
           cargo build --release --no-default-features --bin bithead
           cargo build --release --bin bithead-gui
 
+      - name: Check required glibc version
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          MAX="2.41"
+          ldd --version | head -n 1
+          for BIN in bithead bithead-gui; do
+            NEED="$(objdump -T "target/release/${BIN}" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1 | cut -d_ -f2)"
+            echo "${BIN} needs glibc ${NEED} (limit ${MAX})"
+            if [ "$(printf '%s\n' "${NEED}" "${MAX}" | sort -V | tail -n 1)" != "${MAX}" ]; then
+              echo "::error::${BIN} needs glibc ${NEED}, newer than ${MAX}"
+              exit 1
+            fi
+          done
+
       - name: Package binaries
-        shell: bash
         run: |
           set -euo pipefail
           VERSION="${{ inputs.tag || github.ref_name }}"
+          EXE=""
           case "${{ runner.os }}" in
             Linux) PLATFORM="linux-x86_64" ;;
             macOS) PLATFORM="macos-$(uname -m)" ;;
+            Windows) PLATFORM="windows-x86_64"; EXE=".exe" ;;
           esac
           DIST="bithead-${VERSION}-${PLATFORM}"
           mkdir -p "dist/${DIST}"
-          cp target/release/bithead "dist/${DIST}/"
-          cp target/release/bithead-gui "dist/${DIST}/"
+          cp "target/release/bithead${EXE}" "dist/${DIST}/"
+          cp "target/release/bithead-gui${EXE}" "dist/${DIST}/"
           cp README.md CHANGELOG.md LICENSE-MIT "dist/${DIST}/"
-          tar -czf "dist/${DIST}.tar.gz" -C dist "${DIST}"
           cd dist
-          if command -v sha256sum >/dev/null; then
-            sha256sum "${DIST}.tar.gz" > "${DIST}.tar.gz.sha256"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ARCHIVE="${DIST}.zip"
+            7z a "${ARCHIVE}" "${DIST}"
           else
-            shasum -a 256 "${DIST}.tar.gz" > "${DIST}.tar.gz.sha256"
+            ARCHIVE="${DIST}.tar.gz"
+            tar -czf "${ARCHIVE}" "${DIST}"
+          fi
+          if command -v sha256sum >/dev/null; then
+            sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          else
+            shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
           fi
 
       - name: Create GitHub release
@@ -78,4 +119,5 @@ jobs:
           body_path: CHANGELOG.md
           files: |
             dist/*.tar.gz
+            dist/*.zip
             dist/*.sha256
